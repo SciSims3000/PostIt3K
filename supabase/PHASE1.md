@@ -1,0 +1,89 @@
+# PostIt3K v0.2.0 Phase 1 review notes
+
+The candidate is `migrations/20261213000000_postit3k_v020_phase1.sql`. It targets the empty PostgreSQL 17 application schema on project `frqxdwiovtcqhrdmxgnz`. It has not been applied. Use an atomic migration runner only after independent review. The SQL references Auth users by primary key and does not edit Supabase system tables.
+
+## Deployment checks
+
+1. Inspect [Data API settings](https://supabase.com/dashboard/project/frqxdwiovtcqhrdmxgnz/integrations/data_api/overview). Keep `public` available and `postit3k_private` out of exposed schemas. The SQL guard detects visible database overrides only. The hosted API may get its configuration elsewhere. Run `python3 supabase/tests/check_data_api.py` from the database project directory before and after deployment. The probe prompts for the project publishable key, sends two read-only GET requests to the fixed project host and prints no keys or settings. Only HTTP 406 with `PGRST106` verifies exclusion. A missing table, authentication error or denied table permission is inconclusive. See [PostgREST schemas](https://docs.postgrest.org/en/stable/references/api/schemas.html).
+2. Verify [anonymous sign-ins](https://supabase.com/docs/guides/auth/auth-anonymous) are enabled. Use `signInAnonymously()` once and reuse the session, including in named rooms. No registration is required. The database checks the signed, top-level boolean `is_anonymous` and `auth.uid()`. Missing claims fail closed. The unauthenticated `anon` role has no application access. Use a separate session for a permanent facilitator account.
+3. After deployment a trusted database administrator can enrol a verified permanent account with the parameterized statement below. Bind $1 to its Auth UUID. Remove the row to revoke access, including for an existing JWT. No user can enrol through the application. The initial allowlist is empty.
+
+```sql
+insert into postit3k_private.facilitators (user_id)
+select id from auth.users where id=$1 and is_anonymous is false
+on conflict do nothing;
+
+-- Revocation is a separate operation.
+delete from postit3k_private.facilitators where user_id=$1;
+```
+
+4. Enable the [Cron integration](https://supabase.com/docs/guides/cron/quickstart) and schedule this separately as the migration owner after deployment. Cron was disabled at preflight. No job is installed by the candidate.
+
+```sql
+select cron.schedule(
+  'postit3k-retention', '*/5 * * * *',
+  'select postit3k_private.cleanup()'
+);
+```
+
+The configurable lifetime cap defaults to 168 hours from creation. It is independent of the seven-day retention period. An administrator can bind $1 to an integer from 1 to 8760.
+
+```sql
+update postit3k_private.room_settings set max_lifetime_hours=$1 where singleton;
+```
+
+The default lifetime is the smaller of 24 hours and the cap. On creation and every expiry change, the cap is measured from the original creation time. Repeated extensions cannot move this boundary. Lowering the setting does not shorten existing deadlines until edited. Clients cannot access the settings table.
+
+Closing a room is final. Its first closure timestamp is server-set. Expiry acts as automatic closure for access and cleanup even when the stored status is still open. Derive effective closure from `coalesce(closed_at,expires_at)`. A facilitator can read a retained room for 168 hours after closure. Participants lose state and write access immediately, with only an exact retry receipt available during retention. The job deletes up to 100 due rooms per run with dependent questions, participants and notes. It also removes up to 5,000 stale rate counters older than 24 hours. Physical deletion may lag the deadline until the next successful batch. Monitor Cron failures and overdue rooms. Increase cadence if the backlog grows. No Cron means no scheduled purge. Backups, logs and Auth accounts have their own lifetimes. Auth user deletion cascades to owned rooms or memberships and notes, so coordinate anonymous account cleanup with retention. Deleting a question intentionally deletes its notes.
+
+### Orphaned anonymous accounts
+
+Room cleanup never deletes Auth accounts. Leave automatic Auth deletion disabled. A missing membership or an old sign-in is insufficient evidence of an orphan.
+
+- Only consider a dedicated PostIt3K Auth project or identities with trusted, exclusive PostIt3K provenance. In a shared project without reliable cross-application usage checks, skip deletion entirely. User-editable metadata cannot establish ownership.
+- Produce a read-only candidate report first. Require accounts still marked anonymous, with no linked permanent identity, no active session and at least 30 days of inactivity. Exclude all facilitators, owners, members of **any** room including closed rooms awaiting purge, and accounts used by storage or other applications, including records without foreign keys. Retain any uncertain identity.
+- Require administrator review. Only proceed while account use, joins and identity linking are quiesced across the affected applications. Recheck all conditions immediately before any deletion. Skip active, changed or ambiguous candidates. If races cannot be excluded, retain the account. Use only the server-side Auth Admin interface. Never delete directly from Auth tables or put administrative keys in the frontend. Log outcomes without personal data or tokens. No Auth deletion task is included.
+
+## API behaviour and review choices
+
+- Only allowlisted permanent users can call `create_room(p_title,p_mode,p_max,p_show,p_expires)`. Defaults are anonymous mode, 100 members, sharing off and a 24-hour lifetime. Code generation preserves leading zeroes, retries unique conflicts up to 32 draws and returns a controlled failure on exhaustion. Keep codes as strings. Owners can edit room settings and select their own active question. The composite foreign key clears only the reference on question deletion.
+- Create questions with a distinct nonnegative order per room. Choose live, moderated or hidden at creation. Submissions start closed. The default mode is live. Edit text, order and submission status through the owner policy. Display mode is fixed except for reveal. Use rejection for individual note removal. Direct note deletion is disabled so receipts remain valid.
+- Everybody Thinks uses hidden mode. Only the owner of the open, unexpired room can call `reveal_responses(p_room,p_question)` for its active hidden question. Reveal atomically closes submissions, approves held responses and changes the question to live. Rejected and pending notes remain excluded. A hidden note may be rejected before reveal. Direct approval while hidden fails. A server-set `revealed_at` makes the revealed prompt and its closed submission status final. Use a new question for another round. Ordinary unrevealed questions can still be reopened by their owner. Reveal preserves the room sharing switch. The facilitator can always inspect hidden responses in an owned room.
+- `join_room(p_code,p_display_name)` locks the room before counting distinct memberships at READ COMMITTED isolation. Rejoining uses the same seat even at capacity. The configurable range is 1–1,000. Lowering the limit below current membership fails. Seats count memberships, including disconnected browsers. The code is required again when a participant needs to supply a name.
+- Anonymous mode ignores names. Switching to anonymous permanently clears stored display names on memberships and notes. Switching to named requires each existing participant to rejoin with a name before submitting or seeing shared notes. Earlier anonymous notes stay unattributed. A name is a self-selected label. This cannot erase information already seen or cached. Identity links still exist in the database for membership and rate limits.
+- `submit_response(p_room,p_question,p_submission,p_text,p_colour)` accepts 1–500 characters including surrounding spaces, rejects whitespace-only input and defaults to yellow. Generate one random UUID per intended response and retain the exact request for retries. A matching retry by the same member returns the same note and submission IDs, including after the active question changes. It consumes no new submission quota. A separate budget allows 30 receipt lookups per Auth UUID per minute across all rooms, including conflicting replays of an owned ID. After a rate limit, back off for a minute and retry the original payload with the same UUID. Changed payloads or a reused UUID from a different participant cannot recover another receipt. Retry protection lasts while the note exists. Treat an RPC JSON `error` as a failure even when HTTP succeeds.
+- `room_state(p_room)` returns the active prompt and up to 25 approved responses by default. The room must enable sharing and the question must be live or moderated. Otherwise the notes array is empty. For older pages pass the same question ID as `p_question`, the last row's exact timestamp string and ID as `p_before` and `p_before_id`, and optionally `p_limit` from 1 to 50. Preserve microseconds. Restart if the active question changes. Clear previously rendered notes on visibility changes, closure or access loss.
+- Facilitator reads must select granted columns explicitly. Participants expose only room ID, display name and join time to the owner. Notes omit participant and submission IDs. Realtime is limited to the same note columns with owner-only SELECT policies. The migration requires an empty publication and sets INSERT and UPDATE only for the entire publication, including future tables. [Supabase does not enforce RLS on DELETE events](https://supabase.com/docs/guides/realtime/postgres-changes). Refresh after deletes. Participants use the bounded snapshot.
+
+## Concurrent edits and question order
+
+- `room_state` checks membership before taking the room lock. It then locks and rereads membership to see removal or naming changes. Submission and snapshot reads take shared room and question locks. Closure must wait for an in-flight submission or win first and prevent a new note. The original author may still recover an existing receipt during retention.
+- Reveal takes the room lock first and changes the question and held notes in one transaction. A preceding rejection stays rejected. A concurrent moderator may have to retry. Direct question and moderation writes recheck room state under lock in addition to RLS. Active question deletion needs an exclusive room row lock to clear the reference. A child row may already be locked, so the trigger uses NOWAIT for parent locks to avoid waiting in reverse order. Room deletion cascades are allowed when the parent is already gone.
+- On lock conflict (`55P03`), deadlock (`40P01`) or serialization failure (`40001`), roll back, refetch the affected state and use bounded retries with jitter only if the action is still applicable. After an uncertain reveal result, check `revealed_at` first. Never automatically undo a rejection or reopen a question to make a retry succeed.
+- Reorder in one transaction through a trusted backend using the owner's authenticated context. Lock the owned open room with `FOR UPDATE`, then lock its questions in ID order. Verify the expected old order and that the submitted IDs are an exact permutation, with no duplicates or foreign IDs. For N questions reserve N unused, nonnegative integer positions above both the current maximum and N. Check that the last temporary position fits a signed 32-bit integer. Abort on overflow. Move every row to its own temporary position, then assign final positions 0 through N−1. Scope both updates by room and ID, check both row counts and commit together. The unique constraint is immediate. Separate browser PATCH requests or a direct swap can collide or leave partial state. No reorder endpoint is included.
+
+## Realtime compatibility and frontend reconciliation
+
+PostgreSQL 17 supports a [publication column list](https://www.postgresql.org/docs/17/logical-replication-col-lists.html). The eight note columns include the default replica identity `id`, as required for UPDATE. Keep the default replica identity. The project's installed Realtime reader selects tables and actions via wal2json. Its row filter checks SELECT on the primary key, executes an existence check by ID under RLS and filters payload columns by privilege. Do not rely on publication column lists alone. The authenticated role gets exactly those eight column grants, with no table-wide SELECT. The owner policy decides which rows it can see. Avoid `select *` and broad grants. Verify actual delivery and field names after deployment, especially after Realtime upgrades.
+
+1. Subscribe with the facilitator JWT and a room filter. Buffer events until the subscription is ready and a full authorized snapshot has loaded. Reconcile overlapping events with a fresh read. Key notes by UUID and upsert INSERT and UPDATE events. Ignore events from stale room or question subscriptions.
+2. DELETE events are intentionally disabled across the publication. After question deletion, room closure, expiry, mode changes or access changes, refetch the room, questions and visible notes. Clear removed items, stale names and hidden responses. Treat an empty authorized result as authoritative. Clear protected content on sign-out, revoked access or an authorization failure.
+3. Repeat reconciliation after reconnect, tab focus, question switch and periodically while the board is open. Fetch every page with deterministic ordering before replacing a complete collection. A missing item on a single page does not prove deletion. Discard late snapshots from earlier subscriptions. Participants refresh via `room_state` only, respecting its read budget.
+
+## Abuse protection and rendering
+
+Per Auth UUID, across rooms, the database allows six join attempts, 20 new submission attempts, 60 state reads and ten room creation attempts per one-minute window. Submission attempts are spaced by two seconds. Counters use row locks, and ordinary denials return JSON so counters commit. Invalid, closed, expired and full rooms return the same join error. A valid named room can prompt for a name, which discloses that the code exists. Six digits are guessable. Another anonymous account gets another quota. Exact retries still cost database work. Enable CAPTCHA or Turnstile, review Auth IP limits for classrooms sharing a network, and monitor code guessing and account churn. Enforce upstream request frequency and body-size limits where possible. A proxy only protects traffic forced through it. Avoid logging codes, names, JWTs or response bodies. These controls do not prevent distributed guessing.
+
+Treat titles, prompts, display names and responses from both REST and Realtime as plain, untrusted text, including approved content. Assign the original string to an ordinary element's `textContent` or use escaped framework text interpolation. Use CSS `white-space: pre-wrap` to preserve line breaks. Never put payloads in HTML strings, event handlers, script, styles or URLs. Map colour tokens to a fixed set of CSS classes. Avoid `innerHTML`, raw HTML directives and hand-built markup. Apply this to facilitator previews as well as participant boards. See [OWASP's XSS prevention guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html).
+
+## Verification after independent review
+
+Use synthetic accounts and disposable rooms only. The database integration tests are pending. From the database project directory run `python3 supabase/tests/check_transitions.py` to exercise only the extracted CHECK against SQLite in memory. This does not test PostgreSQL roles, triggers or locks.
+
+After review, use a disposable local Supabase project with the candidate installed, two fresh synthetic Auth identities, psycopg 3 and a local PostgreSQL login configured outside the repo. Run `python3 supabase/tests/check_transitions.py --local OWNER_UUID MEMBER_UUID` with the permanent and anonymous UUIDs respectively. It connects only to loopback on port 54322. Never use a tunnel to a hosted project. The suite creates and cleans up synthetic application fixtures, simulates signed claims under the authenticated role and checks direct writes, timed lock conflicts, receipt limits and reveal finality. Discard the local instance if interrupted. Run the separate Data API probe against the intended project. Neither script deploys the migration.
+
+1. Check the deployed constraints, indexes, grants, function search paths, publication and RLS policies. Run Supabase security advisors. Test signed-out, anonymous, unenrolled permanent, two enrolled owners and revoked sessions. Verify self-enrolment, ownership changes, cross-room operations, direct writes and invocation of internal maintenance functions fail.
+2. Force a duplicate code in an isolated test fixture. Race two users for one remaining seat and a concurrent limit reduction. Test rejoining at capacity. Check named–anonymous–named transitions, stale client state and expiry during joins.
+3. Race identical submissions, then retry immediately, after closure and with changed content. Confirm one row and stable receipts. Test blank, 500 and 501 character inputs, invalid colours, rate limits, inactive prompts, nonmembers and cross-room foreign keys.
+4. Exercise all sharing and moderation states, wrong-owner reveal, concurrent reveal and submission, repeated reveal, active-question deletion, paginated results with equal timestamps and XSS text displayed literally. Verify actual Realtime deliveries using owner, other-owner and participant sessions.
+5. Verify manual closure and automatic expiry just before and after the retention boundary, related row removal, repeated cleanup, Cron history and private schema exclusion.
