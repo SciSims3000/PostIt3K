@@ -108,8 +108,14 @@ begin
   if r.id is null or r.status<>'open' or r.expires_at<=clock_timestamp() or r.active_question_id is distinct from p_question then
     return jsonb_build_object('error','question_unavailable'); end if;
   select * into q from public.questions where id=p_question and room_id=r.id for update;
-  if q.id is null or q.workflow_mode<>'collect' or q.submission_status<>'open' or q.revealed_at is not null then
+  if q.id is null or q.workflow_mode not in ('collect','prioritise')
+     or (q.workflow_mode='collect' and (q.submission_status<>'open' or q.revealed_at is not null)) then
     return jsonb_build_object('error','question_unavailable'); end if;
+  if q.workflow_mode='prioritise' then
+    if p_seconds=0 and q.timer_ends_at<=clock_timestamp() then return jsonb_build_object('error','voting_closed'); end if;
+    update public.questions set timer_ends_at=case when p_seconds=0 then null else least(r.expires_at,clock_timestamp()+make_interval(secs=>p_seconds)) end where id=q.id;
+    return jsonb_build_object('ok',true);
+  end if;
   -- Stopping a timer after expiry keeps collection closed; the host must
   -- explicitly resume. Starting a fresh timer intentionally reopens it.
   update public.questions set
@@ -134,16 +140,17 @@ begin
   return jsonb_build_object('ok',true);
 end; $$;
 
--- Reuse the Phase 1 atomic reveal. Keep sharing off until the owner chooses
--- Prioritise or Present. Owners may reject held notes before reveal.
-create function public.postit_reveal(p_room uuid,p_question uuid) returns jsonb
+-- Reuse the Phase 1 atomic reveal. Sharing remains off by default; the
+-- facilitator may explicitly reveal the approved board on participant devices.
+-- Owners may reject held notes before reveal.
+create function public.postit_reveal(p_room uuid,p_question uuid,p_share boolean default false) returns jsonb
 language plpgsql security definer set search_path='' as $$
 declare result jsonb;
 begin
   result:=postit3k_private.reveal_responses(p_room,p_question);
   if result?'error' then return result; end if;
   update public.questions set workflow_mode='organise',timer_ends_at=null where id=p_question and room_id=p_room;
-  update public.rooms set show_responses=false where id=p_room;
+  update public.rooms set show_responses=coalesce(p_share,false) where id=p_room;
   return result;
 end; $$;
 
@@ -194,7 +201,8 @@ begin
      or not r.show_responses or r.active_question_id is distinct from p_question
      or (r.participation_mode='named' and m.display_name is null) then return jsonb_build_object('error','room_unavailable'); end if;
   select * into q from public.questions where id=p_question and room_id=r.id for share;
-  if q.id is null or q.workflow_mode<>'prioritise' or q.display_mode='hidden' then return jsonb_build_object('error','voting_closed'); end if;
+  if q.id is null or q.workflow_mode<>'prioritise' or q.display_mode='hidden'
+     or (q.timer_ends_at is not null and q.timer_ends_at<=clock_timestamp()) then return jsonb_build_object('error','voting_closed'); end if;
   select id into n from public.notes where id=p_note and room_id=r.id and question_id=q.id and moderation_status='approved' for share;
   if n is null then return jsonb_build_object('error','note_unavailable'); end if;
   select count(*) into current_count from postit3k_private.votes where question_id=q.id and participant_id=m.id;
@@ -267,13 +275,13 @@ end; $$;
 revoke all on function public.postit_create_board(text,text,text),
   public.postit_next_question(uuid,text,text),public.postit_phase(uuid,uuid,text),
   public.postit_timer(uuid,uuid,integer),public.postit_collection(uuid,uuid,boolean),
-  public.postit_reveal(uuid,uuid),public.postit_group(uuid,uuid,text,text,text,uuid),
+  public.postit_reveal(uuid,uuid,boolean),public.postit_group(uuid,uuid,text,text,text,uuid),
   public.postit_vote(uuid,uuid,uuid,boolean),public.postit_guest_state(uuid,uuid,timestamptz,uuid,integer),
   public.postit_host_state(uuid,uuid,timestamptz,uuid,integer) from public,anon,authenticated,service_role;
 grant execute on function public.postit_create_board(text,text,text),
   public.postit_next_question(uuid,text,text),public.postit_phase(uuid,uuid,text),
   public.postit_timer(uuid,uuid,integer),public.postit_collection(uuid,uuid,boolean),
-  public.postit_reveal(uuid,uuid),public.postit_group(uuid,uuid,text,text,text,uuid),
+  public.postit_reveal(uuid,uuid,boolean),public.postit_group(uuid,uuid,text,text,text,uuid),
   public.postit_vote(uuid,uuid,uuid,boolean),public.postit_guest_state(uuid,uuid,timestamptz,uuid,integer),
   public.postit_host_state(uuid,uuid,timestamptz,uuid,integer) to authenticated;
 

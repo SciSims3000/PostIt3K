@@ -18,11 +18,11 @@ rooms). Authentication is stored only in the current tab's session storage.
 Use non-sensitive test ideas only until the hosted security and retention checks
 are complete.
 
-- **Collect:** moderated submissions or a hidden, simultaneous-reveal round;
+- **Collect:** moderated submissions or a hidden, simultaneous-reveal round (optionally on participant devices);
   pause collection or set a server-enforced 1–60 minute countdown.
 - **Organise:** group approved ideas, drag or use the accessible group selector.
 - **Prioritise:** each participant can select three distinct ideas; remove a vote
-  to change it. Participants cannot see totals yet.
+  to change it. Optional server-controlled voting countdown. Participants cannot see totals yet.
 - **Present:** approved ideas sorted by votes within groups; voting is closed.
   Full screen excludes facilitator controls and the private review queue.
 

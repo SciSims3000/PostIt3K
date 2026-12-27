@@ -15,7 +15,7 @@
     present:'Voting is closed. Results are ordered by votes within each group.'};
   let client, init, token='', widget, host=false, session=null, busy=false, room=null, snapshot=null,
     notes=[], pending=null, generation=0, refreshing=false, refreshAgain=false, subscription=null,
-    pages=1, hasMore=false, clockOffset=0, lastPoll=0, healthy=false, qrCode='', signature='';
+    pages=1, hasMore=false, clockOffset=0, lastPoll=0, healthy=false, qrCode='', signature='', lastQuestionId=null;
   const status=t=>$('liveStatus').textContent=t;
   const hint=t=>$('guestHint').textContent=t;
   const shown=id=>!$(id).hidden;
@@ -70,11 +70,11 @@
     for (const id of ['pauseLive','revealLive','startTimer','stopTimer','addLiveGroup','copyApproved','exportLive','nextRound','closeLive']) $(id).disabled=!active;
     for(const b of $('workflow').querySelectorAll('button')) b.disabled=!active||b.dataset.phase===q()?.workflow_mode||(q()?.revealed_at&&b.dataset.phase==='collect');
     $('pauseLive').disabled||=q()?.workflow_mode!=='collect'||!!q()?.revealed_at;
-    $('startTimer').disabled||=q()?.workflow_mode!=='collect'||q()?.submission_status!=='open'||!!q()?.revealed_at;
+    $('startTimer').disabled||=q()?.workflow_mode!=='prioritise'&&(q()?.workflow_mode!=='collect'||q()?.submission_status!=='open'||!!q()?.revealed_at);
     $('stopTimer').disabled||=!q()?.timer_ends_at;
     $('addLiveGroup').disabled||=q()?.workflow_mode!=='organise';
     $('moreIdeas').disabled=busy||refreshing||!healthy;
-    for(const b of document.querySelectorAll('[data-board-action]')) b.disabled=busy||!healthy||b.dataset.locked==='true';
+    for(const b of document.querySelectorAll('[data-board-action]')) b.disabled=busy||!healthy||b.dataset.locked==='true'||(!host&&q()?.workflow_mode==='prioritise'&&timeLeft()===0);
   }
   function role(h) {
     host=h;$('hostFields').hidden=!h;$('joinFields').hidden=h;
@@ -95,7 +95,7 @@
     setControls();
   }
   function stopRoom() {
-    generation++;room=null;pages=1;hasMore=false;pending=null;refreshAgain=false;lastPoll=0;
+    generation++;room=null;lastQuestionId=null;pages=1;hasMore=false;pending=null;refreshAgain=false;lastPoll=0;
     if(subscription&&client)void client.removeChannel(subscription);
     subscription=null;clearBoard();$('hosting').hidden=true;$('sendBox').hidden=true;$('leave').hidden=true;
     $('reply').value='';$('guestName').value='';$('guestNameWrap').hidden=true;
@@ -110,7 +110,8 @@
     const t=timeLeft();
     const label=t===null?'':t===0?'Time is up':fmt(t);
     $('hostTimer').textContent=$('guestTimer').textContent=label;
-    if(!host&&t===0&&q().workflow_mode==='collect')hint('Time is up. Wait for the facilitator.');
+    if(!host&&t===0&&['collect','prioritise'].includes(q().workflow_mode))hint('Time is up. Wait for the facilitator.');
+    if(!host&&q().workflow_mode==='prioritise')for(const b of $('guestBoard').querySelectorAll('button[data-board-action]'))b.disabled=busy||!healthy||t===0||b.dataset.locked==='true';
     if(host)$('pauseLive').textContent=collectionOpen()?'Pause submissions':'Resume submissions';
     setControls();
   }
@@ -236,7 +237,7 @@
       if(!Number.isFinite(clockOffset))clockOffset=0;
       if(Date.parse(base.expires_at)<=now())throw serviceError('room_unavailable');
       if(!h&&base.name_required){stopRoom();accessView();$('guestNameWrap').hidden=false;status('This room now requires a name. Rejoin with your display name.');return;}
-      const changed=q()?.id && q().id!==base.question.id;
+      const changed=lastQuestionId && lastQuestionId!==base.question.id;lastQuestionId=base.question.id;
       if(changed&&!h){
         pages=1;
         if(pending){hint('New question. Your previous submission may need confirmation. Retry or discard it before writing another.');}
@@ -327,7 +328,7 @@
     $('phaseHint').textContent=HINTS[phase];$('approvedCount').textContent=approved.length+' visible ideas'+(hasMore?' (first 1,000)':'');
     $('pendingCount').textContent=waiting.length+' awaiting review · '+approved.length+' visible';
     $('revealLive').hidden=question.display_mode!=='hidden';$('addLiveGroup').hidden=phase!=='organise';
-    $('pauseLive').hidden=phase!=='collect';$('startTimer').hidden=$('stopTimer').hidden=$('timerMinutes').hidden=$('timerLabel').hidden=phase!=='collect';
+    $('pauseLive').hidden=phase!=='collect';$('startTimer').hidden=$('stopTimer').hidden=$('timerMinutes').hidden=$('timerLabel').hidden=!['collect','prioritise'].includes(phase);
     for(const b of $('workflow').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.phase===phase));
     drawQR();
     const sig=JSON.stringify([question.id,phase,question.display_mode,question.board_groups,notes]);
@@ -373,7 +374,7 @@
     await rpc('postit_phase',{...ctx(),p_mode:phase});await refresh(true);
   });};
   $('pauseLive').onclick=()=>run(async()=>{await rpc('postit_collection',{...ctx(),p_open:!collectionOpen()});await refresh(true);});
-  $('revealLive').onclick=()=>run(async()=>{if(confirm('Reveal all held ideas simultaneously? This permanently closes this question to new submissions.')){await rpc('postit_reveal',ctx());await refresh(true);}});
+  $('revealLive').onclick=()=>run(async()=>{if(confirm('Reveal all held ideas simultaneously? This permanently closes this question to new submissions.')){const share=confirm('Also show the revealed board on participant devices? Cancel reveals only on the facilitator board.');await rpc('postit_reveal',{...ctx(),p_share:share});await refresh(true);}});
   $('startTimer').onclick=()=>run(async()=>{const m=Number($('timerMinutes').value);if(!Number.isInteger(m)||m<1||m>60)throw new Error('Choose 1–60 whole minutes.');await rpc('postit_timer',{...ctx(),p_seconds:m*60});await refresh(true);});
   $('stopTimer').onclick=()=>run(async()=>{await rpc('postit_timer',{...ctx(),p_seconds:0});await refresh(true);});
   $('addLiveGroup').onclick=()=>run(async()=>{const n=prompt('Group name')?.trim();if(n)await groupAction('add','',n);});

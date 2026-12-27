@@ -13,8 +13,9 @@
   Data API probe returned a non-JSON response in the development environment.
 - Local JS syntax and Phase 1 extracted reveal CHECK passed. The development
   environment lacks a working Chromium binary and PostgreSQL server; the
-  browser and PostgreSQL integration harnesses are provided for CI and remain
-  **unverified until successful runs**. Hosted Auth, CAPTCHA, RLS, Realtime and
+  browser and PostgreSQL integration harnesses are provided for CI. The initial
+  RC1 commit passed [both CI jobs](https://github.com/SciSims3000/PostIt3K/actions/runs/52107756108);
+  the follow-up voting countdown and explicit reveal sharing require another CI pass. Hosted Auth, CAPTCHA, RLS, Realtime and
   collaboration are independently unverified. Keep main/live v0.2.0 until
   these gates pass.
 
@@ -40,8 +41,9 @@ Group and vote metadata remain in an unexposed schema with RLS and no direct
 client grants. Present displays aggregate vote counts; the host can see counts
 during voting, but the participant cannot. Hidden held notes cannot be
 approved directly; original reveal RPC validates and atomically publishes held
-notes to the facilitator board. Choosing Prioritise/Present then permits
-participant sharing. A revealed question is final; a new round creates a new
+notes to the facilitator board. The facilitator can explicitly reveal on participant devices as well; otherwise
+choosing Prioritise/Present permits participant sharing. Optional voting deadline
+is also server-enforced. A revealed question is final; a new round creates a new
 question rather than reopening it.
 
 Private review and projection share one page; project only using full screen.

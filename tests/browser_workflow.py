@@ -72,7 +72,7 @@ class Fixture:
         if name in ('postit_host_state','postit_guest_state'):
             if name=='postit_host_state' and not host:return fail('forbidden')
             if name=='postit_guest_state' and uid not in self.members:return fail('room_unavailable')
-            shared=self.q['workflow_mode'] in ('prioritise','present') and self.q['display_mode']!='hidden'
+            shared=self.room.get('shared',False) and self.q['display_mode']!='hidden'
             rows=[]
             for n in self.notes:
                 if n['moderation_status']=='rejected' or (not host and (not shared or n['moderation_status']!='approved')):continue
@@ -89,7 +89,7 @@ class Fixture:
             return ok({'remaining':3-len(v)})
         if not host:return fail('forbidden')
         if name=='postit_phase':
-            self.q.update(workflow_mode=p['p_mode'],submission_status='open' if p['p_mode']=='collect' else 'closed',timer_ends_at=None)
+            self.q.update(workflow_mode=p['p_mode'],submission_status='open' if p['p_mode']=='collect' else 'closed',timer_ends_at=None);self.room['shared']=p['p_mode'] in ('prioritise','present')
         elif name=='postit_group':
             if p['p_action']=='add':self.q['board_groups'].append(p['p_new'])
             elif p['p_action']=='move':
@@ -97,7 +97,7 @@ class Fixture:
         elif name=='postit_collection':self.q.update(submission_status='open' if p['p_open'] else 'closed',timer_ends_at=None)
         elif name=='postit_timer':self.q['timer_ends_at']=stamp(p['p_seconds']) if p['p_seconds'] else None
         elif name=='postit_reveal':
-            self.q.update(display_mode='live',workflow_mode='organise',submission_status='closed',revealed_at=stamp(),timer_ends_at=None)
+            self.q.update(display_mode='live',workflow_mode='organise',submission_status='closed',revealed_at=stamp(),timer_ends_at=None);self.room['shared']=p.get('p_share',False)
             for n in self.notes:
                 if n['moderation_status']=='held':n['moderation_status']='approved'
         elif name=='postit_next_question':
@@ -141,12 +141,15 @@ with sync_playwright() as playwright:
     check(guest,'#liveStatus','Idea received.');assert len(fixture.notes)==1
     check(host,'#review','<img src=x onerror=alert(1)>');assert host.locator('#review img').count()==0
     assert host.locator('#approved').inner_text().find('<img')==-1
-    dialog(host);click(host,'#revealLive');check(host,'#approved','<img src=x onerror=alert(1)>')
-    check(host,'#screenPhase','Organise')
+    host.on('dialog',accept_reveal:=lambda d:d.accept());click(host,'#revealLive');check(host,'#approved','<img src=x onerror=alert(1)>')
+    host.remove_listener('dialog',accept_reveal)
+    check(host,'#screenPhase','Organise');check(guest,'#guestBoard','<img src=x onerror=alert(1)>')
     dialog(host,'Investigation');click(host,'#addLiveGroup');check(host,'#approved','Investigation')
     host.locator('#approved select').select_option('Investigation');check(host,'#approved','Investigation · 1')
     dialog(host);click(host,'[data-phase=prioritise]');check(guest,'#guestBoard','<img src=x onerror=alert(1)>')
     click(guest,'#guestBoard button');check(guest,'#guestHint','2 of 3 votes')
+    click(host,'#startTimer');expect(guest.locator('#guestTimer')).to_contain_text(':',timeout=12000)
+    fixture.q['timer_ends_at']=stamp(-1);check(guest,'#guestTimer','Time is up');expect(guest.locator('#guestBoard button')).to_be_disabled()
     dialog(host);click(host,'[data-phase=present]');check(guest,'#guestBoard','1 votes')
     # Leave/rejoin/resume on facilitator unchanged room, access fail-closed after closure.
     dialog(host);click(host,'#closeLive');check(host,'#liveStatus','Room ended.')
