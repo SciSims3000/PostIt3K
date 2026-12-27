@@ -107,6 +107,11 @@
   }
   function tick() {
     if(!q())return;
+    // Expiry is a privacy boundary, not merely a submission deadline. Clear
+    // immediately on the server-adjusted clock instead of waiting for polling.
+    if(Date.parse(snapshot.expires_at)<=now()){
+      stopRoom();accessView();status('Room expired.');return;
+    }
     const t=timeLeft();
     const label=t===null?'':t===0?'Time is up':fmt(t);
     $('hostTimer').textContent=$('guestTimer').textContent=label;
@@ -349,7 +354,7 @@
     else if(question.display_mode==='hidden')hint('Ideas remain hidden until the facilitator reveals them.');
     else if(collectionOpen())hint('Your idea goes to the facilitator for review.');
     else hint('Wait for the facilitator.');
-    const sig=JSON.stringify([question.id,phase,question.board_groups,snapshot.remaining_votes,notes]);
+    const sig=JSON.stringify([question.id,phase,question.display_mode,snapshot.show_responses,question.board_groups,snapshot.remaining_votes,notes]);
     if(sig!==signature){signature=sig;if(snapshot.show_responses&&question.display_mode!=='hidden')drawLanes($('guestBoard'),notes);else $('guestBoard').replaceChildren();}
     tick();
   }
