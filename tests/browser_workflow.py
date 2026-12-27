@@ -37,7 +37,7 @@ CAPTCHA="window.turnstile={render:(_,o)=>{setTimeout(()=>o.callback('fixture-tok
 QR="window.QRCode=function(el,o){el.textContent='fixture QR';el.dataset.url=o.text};QRCode.CorrectLevel={M:1};"
 def stamp(delta=0):return (datetime.now(timezone.utc)+timedelta(seconds=delta)).isoformat()
 class Fixture:
-    def __init__(self):self.room=None;self.q=None;self.notes=[];self.members=set();self.votes={};self.receipts={};self.reject_next=False;self.lose_next=False
+    def __init__(self):self.room=None;self.q=None;self.notes=[];self.members=set();self.votes={};self.receipts={};self.reject_next=False;self.lose_next=False;self.guest_expiry=None;self.guest_reads=0
     def response(self,name,p,session):
         user=(session or {}).get('user',{});uid=user.get('id');host=uid=='host'
         def ok(data):return {'data':data,'error':None}
@@ -78,7 +78,8 @@ class Fixture:
                 if n['moderation_status']=='rejected' or (not host and (not shared or n['moderation_status']!='approved')):continue
                 count=sum(n['id'] in x for x in self.votes.values())
                 rows.append({**n,'votes':count if host or self.q['workflow_mode']=='present' else None,'voted':n['id'] in self.votes.get(uid,set())})
-            return ok({**self.room,'question':self.q,'notes':rows,'show_responses':shared,'remaining_votes':3-len(self.votes.get(uid,set())),'server_time':stamp()})
+            if not host:self.guest_reads+=1
+            return ok({**self.room,'expires_at':self.guest_expiry if not host and self.guest_expiry else self.room['expires_at'],'question':self.q,'notes':rows,'show_responses':shared,'remaining_votes':3-len(self.votes.get(uid,set())),'server_time':stamp()})
         if name=='postit_vote':
             if host or uid not in self.members or self.q['workflow_mode']!='prioritise':return fail('voting_closed')
             v=self.votes.setdefault(uid,set())
@@ -151,6 +152,19 @@ with sync_playwright() as playwright:
     click(host,'#startTimer');expect(guest.locator('#guestTimer')).to_contain_text(':',timeout=12000)
     fixture.q['timer_ends_at']=stamp(-1);check(guest,'#guestTimer','Time is up');expect(guest.locator('#guestBoard button')).to_be_disabled()
     dialog(host);click(host,'[data-phase=present]');check(guest,'#guestBoard','1 votes')
+    # An approaching server-reported room expiry must clear the guest board
+    # without waiting for another polling interval (fixture-only clock override).
+    fixture.guest_expiry=stamp(3)
+    reads=fixture.guest_reads
+    guest.evaluate("window.dispatchEvent(new Event('focus'))")
+    deadline=time.monotonic()+2
+    while fixture.guest_reads==reads and time.monotonic()<deadline:guest.wait_for_timeout(50)
+    assert fixture.guest_reads>reads,'Expiry snapshot was fetched'
+    check(guest,'#liveStatus','Room expired.',timeout=4000)
+    expect(guest.locator('#access')).to_be_visible()
+    assert guest.locator('#guestBoard .note').count()==0
+    fixture.guest_expiry=None
+    click(guest,'#connect');check(guest,'#guestBoard','1 votes')
     # Leave/rejoin/resume on facilitator unchanged room, access fail-closed after closure.
     dialog(host);click(host,'#closeLive');check(host,'#liveStatus','Room ended.')
     check(guest,'#liveStatus','Room unavailable',timeout=15000)
