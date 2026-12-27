@@ -1,2 +1,46 @@
-# Post-it 3K v0.1.0
-Local prototype. Serve with `python3 -m http.server 8000` from this folder, then open http://localhost:8000 in two tabs. Select Facilitator in one and Participant in the other. LocalStorage and BroadcastChannel provide same-origin, same-browser synchronisation. This is not a secure facilitator/participant separation or a networked room. Do not enter sensitive information. Simultaneous writes may overwrite each other in this prototype. Next milestone: authenticated facilitator, server-enforced room permissions, anonymous participant tokens and realtime database updates. GitHub Pages can serve index.html directly without a build step.
+# Post-it 3K — collaborative whiteboard
+
+The original GitHub Pages application. The main branch currently serves v0.2.0;
+this v0.3.0 release candidate must not be merged until the deployment gates pass.
+No additional website or repository is required.
+
+## Local board
+Open `index.html` via a static HTTP server (`python3 -m http.server 8000`).
+The original facilitator/participant tabs, question lists, groups, manual tallies,
+undo, fullscreen and CSV export are retained. Local mode shares data only across
+tabs in the same browser and origin. It is not a secure network room.
+
+## Live room
+Select **Live room**, host with an enrolled permanent facilitator account, or join
+using the server-issued six-digit code/QR link. Participants use an anonymous
+Supabase Auth identity (a self-chosen name is additionally required in named
+rooms). Authentication is stored only in the current tab's session storage.
+Use non-sensitive test ideas only until the hosted security and retention checks
+are complete.
+
+- **Collect:** moderated submissions or a hidden, simultaneous-reveal round;
+  pause collection or set a server-enforced 1–60 minute countdown.
+- **Organise:** group approved ideas, drag or use the accessible group selector.
+- **Prioritise:** each participant can select three distinct ideas; remove a vote
+  to change it. Participants cannot see totals yet.
+- **Present:** approved ideas sorted by votes within groups; voting is closed.
+  Full screen excludes facilitator controls and the private review queue.
+
+Facilitators can resume open rooms after signing in again, reject ideas, create
+another question, copy approved ideas (without names) to local storage, export
+the active approved board, or end a room. The live board is synchronised through
+the existing Supabase project with owner-only Realtime invalidations and
+authoritative polling. No participant direct table access is added.
+
+## Release verification
+See [Phase 1 security review](supabase/PHASE1.md) and
+[Phase 2 workflow and release gates](supabase/PHASE2.md). The release candidate
+requires both migrations. Do not deploy it ahead of the database or disable
+CAPTCHA, RLS or retention controls to make a test pass.
+
+Tests: `node --check live-room.js`, `python supabase/tests/check_transitions.py`,
+`python tests/browser_workflow.py` with Playwright Chromium, and
+`python tests/workflow_db.py` on a **disposable loopback PostgreSQL 17** fixture.
+The browser harness uses an explicitly fake service, not production. The
+database harness simulates Auth claims, not real Supabase authentication or
+Realtime delivery. Hosted multi-device testing remains a separate release gate.

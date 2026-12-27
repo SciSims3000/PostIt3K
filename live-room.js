@@ -1,0 +1,415 @@
+/* PostIt3K v0.3.0 release candidate; keeps the existing local board intact.
+   No service-role keys. Auth stays in this tab's session storage. */
+(() => {
+  'use strict';
+  const CONFIG = {
+    url: 'https://frqxdwiovtcqhrdmxgnz.supabase.co',
+    key: 'sb_publishable_J5Td72FaHHIcPhlUHGHTWw_lD-oJOIo',
+    captcha: '0x4AAAAAAGtE8FyBh_O1rpLD'
+  };
+  const PALETTE = {yellow:'#fff0a5',pink:'#ffd5e0',blue:'#d8eaff',green:'#d9f2ce',purple:'#e6dbff',orange:'#ffdfbd'};
+  const TITLES = {collect:'Collect',organise:'Organise',prioritise:'Prioritise',present:'Present'};
+  const HINTS = {collect:'Invite independent ideas. Review before they appear, or reveal a hidden round together.',
+    organise:'Arrange approved ideas into groups. Submissions are paused.',
+    prioritise:'Participants can select up to three different ideas. Totals remain hidden from participants until Present.',
+    present:'Voting is closed. Results are ordered by votes within each group.'};
+  let client, init, token='', widget, host=false, session=null, busy=false, room=null, snapshot=null,
+    notes=[], pending=null, generation=0, refreshing=false, refreshAgain=false, subscription=null,
+    pages=1, hasMore=false, clockOffset=0, lastPoll=0, healthy=false, qrCode='', signature='';
+  const status=t=>$('liveStatus').textContent=t;
+  const hint=t=>$('guestHint').textContent=t;
+  const shown=id=>!$(id).hidden;
+  const q=()=>snapshot?.question;
+  const now=()=>Date.now()+clockOffset;
+  const timeLeft=()=>q()?.timer_ends_at ? Math.max(0,Date.parse(q().timer_ends_at)-now()) : null;
+  const collectionOpen=()=>healthy && q()?.workflow_mode==='collect' && q()?.submission_status==='open'
+    && (timeLeft()===null || timeLeft()>0) && Date.parse(snapshot.expires_at)>now();
+  const retryReady=()=>!!pending && pending.room===room && pending.text===$('reply').value.trim() && pending.colour===$('noteColour').value;
+  const fmt=ms=>{const s=Math.max(0,Math.ceil(ms/1000));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
+  const errorText=e=>({
+    forbidden:'This account is not enrolled as a facilitator, or room access has been revoked.',
+    room_unavailable:'Room unavailable, closed, expired or full.',
+    question_unavailable:'This question is no longer accepting that action.',
+    rate_limited:'Too many requests. Wait one minute before trying again.',
+    display_name_required_max_80:'This room requires a display name (maximum 80 characters).',
+    rejoin_with_name:'Rejoin this room with a display name.',
+    vote_limit:'You have used all three votes. Remove a vote to choose another idea.',
+    reveal_or_new_question_required:'Reveal the hidden round first, or start a new question to collect again.',
+    question_changed:'The facilitator changed the active question.',
+    invalid_group:'Choose a unique group name, up to 45 characters.',
+    invalid_group_action:'Group unavailable or maximum group count reached.',
+    voting_closed:'Voting has closed.',
+    note_unavailable:'That idea is no longer available.',
+    submission_conflict:'This submission ID is already in use. Start a new draft.',
+    anonymous_session_required:'Join as a participant before submitting.',
+    invalid_response:'Write an idea of 1–500 characters.',
+    organise_required:'Switch to Organise to edit groups.'
+  })[e.code||e.message] || (e.code==='PGRST202'?'The live database has not been upgraded to this release. Use the local board.':e.message||'Connection failed.');
+  function serviceError(code,message){const e=new Error(message||code);e.code=code;return e}
+  async function result(call) {
+    const {data,error}=await call;
+    if(error)throw serviceError(error.code||'network',error.message);
+    if(data?.error)throw serviceError(data.error);
+    return data;
+  }
+  const rpc=(name,params={})=>result(client.rpc(name,params));
+  const update=(table,id,patch)=>result(client.from(table).update(patch).eq('id',id).select('id').single());
+  const ctx=()=>({p_room:room,p_question:q()?.id});
+  const loadScript=src=>new Promise((ok,no)=>{
+    const script=document.createElement('script');script.src=src;script.onload=ok;script.onerror=()=>no(new Error('Live service unavailable. Reload or use the local board.'));document.head.append(script);
+  });
+  function setControls() {
+    const compatible=session?.user && (host ? session.user.is_anonymous!==true : session.user.is_anonymous===true);
+    $('connect').disabled=busy||!client||(!compatible&&!token);
+    $('asHost').disabled=$('asGuest').disabled=busy;
+    $('createLive').disabled=busy;
+    $('sendLive').disabled=busy||(!collectionOpen()&&!retryReady())||snapshot?.name_required;
+    $('sendLive').textContent=retryReady()?'Retry idea':'Send idea';
+    $('noteColour').disabled=busy;
+    const active=healthy&&!!q()&&!busy;
+    for (const id of ['pauseLive','revealLive','startTimer','stopTimer','addLiveGroup','copyApproved','exportLive','nextRound','closeLive']) $(id).disabled=!active;
+    for(const b of $('workflow').querySelectorAll('button')) b.disabled=!active||b.dataset.phase===q()?.workflow_mode||(q()?.revealed_at&&b.dataset.phase==='collect');
+    $('pauseLive').disabled||=q()?.workflow_mode!=='collect'||!!q()?.revealed_at;
+    $('startTimer').disabled||=q()?.workflow_mode!=='collect'||q()?.submission_status!=='open'||!!q()?.revealed_at;
+    $('stopTimer').disabled||=!q()?.timer_ends_at;
+    $('addLiveGroup').disabled||=q()?.workflow_mode!=='organise';
+    $('moreIdeas').disabled=busy||refreshing||!healthy;
+    for(const b of document.querySelectorAll('[data-board-action]')) b.disabled=busy||!healthy||b.dataset.locked==='true';
+  }
+  function role(h) {
+    host=h;$('hostFields').hidden=!h;$('joinFields').hidden=h;
+    $('connect').textContent=h?'Sign in as facilitator':'Join room';
+    $('asGuest').setAttribute('aria-pressed',String(!h));$('asHost').setAttribute('aria-pressed',String(h));
+    setControls();
+  }
+  function swap(live) {
+    $('local').hidden=live;$('online').hidden=!live;
+    for(const id of ['guestTab','hostTab','liveBtn'])$(id).hidden=live;
+  }
+  function clearBoard() {
+    healthy=false;signature='';snapshot=null;notes=[];
+    $('approved').replaceChildren();$('review').replaceChildren();$('guestBoard').replaceChildren();
+    for(const id of ['liveTitle','topicText','hostTimer','guestTimer','approvedCount','pendingCount','screenPhase','guestPhase','joinNumber'])$(id).textContent='';
+    $('qr').replaceChildren();qrCode='';$('moreIdeas').hidden=true;
+    $('compose').hidden=true;$('revealLive').hidden=true;$('addLiveGroup').hidden=true;
+    setControls();
+  }
+  function stopRoom() {
+    generation++;room=null;pages=1;hasMore=false;pending=null;refreshAgain=false;lastPoll=0;
+    if(subscription&&client)void client.removeChannel(subscription);
+    subscription=null;clearBoard();$('hosting').hidden=true;$('sendBox').hidden=true;$('leave').hidden=true;
+    $('reply').value='';$('guestName').value='';$('guestNameWrap').hidden=true;
+  }
+  function accessView() { $('access').hidden=false;$('roomSetup').hidden=true;$('leave').hidden=true; }
+  function showRoom(h) { $('access').hidden=true;$('roomSetup').hidden=true;$('hosting').hidden=!h;$('sendBox').hidden=h;$('leave').hidden=false; }
+  function resetCaptcha() {
+    token='';if(widget!==undefined&&window.turnstile)try{turnstile.reset(widget)}catch{}setControls();
+  }
+  function tick() {
+    if(!q())return;
+    const t=timeLeft();
+    const label=t===null?'':t===0?'Time is up':fmt(t);
+    $('hostTimer').textContent=$('guestTimer').textContent=label;
+    if(!host&&t===0&&q().workflow_mode==='collect')hint('Time is up. Wait for the facilitator.');
+    if(host)$('pauseLive').textContent=collectionOpen()?'Pause submissions':'Resume submissions';
+    setControls();
+  }
+  async function initialise() {
+    if(init)return init;
+    init=(async()=>{
+      status('Loading live services…');
+      // QR is optional; the room code and copyable link remain available.
+      loadScript('https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js').then(drawQR).catch(()=>{});
+      await loadScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js');
+      client=supabase.createClient(CONFIG.url,CONFIG.key,{auth:{storage:sessionStorage,storageKey:'postit3k-live-v03',persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});
+      const res=await client.auth.getSession();session=res.data.session;
+      client.auth.onAuthStateChange((event,s)=>{
+        session=s;
+        if(event==='SIGNED_OUT'){stopRoom();accessView();status('Signed out.');}
+        setControls();
+      });
+      window.initCaptcha=()=>{widget=turnstile.render('#captcha',{sitekey:CONFIG.captcha,
+        callback:t=>{token=t;setControls();if(!room)status('Security check ready.');},
+        'expired-callback':()=>{token='';setControls();if(!room)status('Security check expired. Please try again.');},
+        'error-callback':()=>{token='';setControls();if(!room)status('Security check failed. Reload or use the local board.');}})};
+      status(session?'Existing tab session available.':'Complete the security check.');
+      setControls();
+      await loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?onload=initCaptcha&render=explicit');
+    })();
+    try{await init}catch(e){init=null;status(errorText(e));throw e}
+  }
+  async function run(fn) {
+    if(busy)return;
+    busy=true;setControls();
+    try {await fn();}
+    catch(e){status(errorText(e));}
+    finally{busy=false;setControls();if(refreshAgain)void refresh();}
+  }
+  $('asHost').onclick=()=>role(true);
+  $('asGuest').onclick=()=>role(false);
+  $('backLocal').onclick=()=>{$('pass').value='';swap(false);clearBoard();};
+  $('liveBtn').onclick=async()=>{
+    swap(true);
+    if(room){await refresh();return;}
+    if(!init){role(false);$('topic').value=state.questions[state.index];}
+    try{await initialise()}catch{}
+  };
+  async function authenticate() {
+    const same=session?.user && (host? session.user.is_anonymous!==true : session.user.is_anonymous===true);
+    if(same)return;
+    if(!token)throw new Error('Complete the security check.');
+    if(session){await result(client.auth.signOut({scope:'local'}));session=null;}
+    const options={captchaToken:token};
+    try {
+      const data=await result(host
+        ?client.auth.signInWithPassword({email:$('mail').value.trim(),password:$('pass').value,options})
+        :client.auth.signInAnonymously({options}));
+      session=data.session;
+      if(!session?.user || (host?session.user.is_anonymous===true:session.user.is_anonymous!==true))throw new Error('Unexpected authentication role.');
+    } finally{$('pass').value='';resetCaptcha();}
+  }
+  async function roomList() {
+    $('resumeRooms').replaceChildren();
+    // Existing Phase 1 owner-only RLS; no cross-room listing is allowed.
+    const rows=await result(client.from('rooms').select('id,title,joining_code,expires_at,status').eq('status','open').gt('expires_at',new Date().toISOString()).order('created_at',{ascending:false}).limit(20));
+    if(rows.length){
+      $('resumeRooms').append(node('h3','','Resume an open room'));
+      for(const r of rows){const row=node('div','row resume');row.append(node('span','grow',r.title+' · '+r.joining_code),btn('Resume',()=>run(()=>enter(r.id,true))));$('resumeRooms').append(row);}
+    }
+  }
+  $('connect').onclick=()=>run(async()=>{
+    if(host&&(!session?.user||session.user.is_anonymous===true)&&(!$('mail').value.trim()||!$('pass').value))throw new Error('Enter your facilitator email and password.');
+    const code=$('code').value.trim();
+    if(!host&&!/^\d{6}$/.test(code))throw new Error('Enter exactly six digits.');
+    status('Connecting…');await authenticate();
+    if(host){$('access').hidden=true;$('roomSetup').hidden=false;status('Signed in. Room creation requires an enrolled facilitator account.');await roomList();return;}
+    let joined;
+    try{joined=await rpc('join_room',{p_code:code,p_display_name:$('guestName').value.trim()||null});}
+    catch(e){if(e.code==='display_name_required_max_80'){$('guestNameWrap').hidden=false;$('guestName').focus();}throw e;}
+    await enter(joined.room_id,false);
+  });
+  $('createLive').onclick=()=>run(async()=>{
+    const text=$('topic').value.trim();if(!text||text.length>2000)throw new Error('Enter a question up to 2,000 characters.');
+    const r=await rpc('postit_create_board',{p_text:text,p_identity:$('liveIdentity').value,p_display:$('roundStyle').value});
+    await enter(r.room_id,true);
+  });
+  $('signOut').onclick=()=>run(async()=>{await result(client.auth.signOut({scope:'local'}));stopRoom();accessView();resetCaptcha();});
+  async function enter(id,h) {
+    stopRoom();host=h;room=id;showRoom(h);status('Loading room…');
+    if(h)subscribe(id);
+    await refresh(true);
+  }
+  function subscribe(id) {
+    const g=generation;
+    subscription=client.channel('postit-room-'+crypto.randomUUID())
+      .on('postgres_changes',{event:'INSERT',schema:'public',table:'notes',filter:'room_id=eq.'+id},()=>{if(g===generation)queueRefresh()})
+      .on('postgres_changes',{event:'UPDATE',schema:'public',table:'notes',filter:'room_id=eq.'+id},()=>{if(g===generation)queueRefresh()})
+      .subscribe(s=>{if(g===generation&&s==='SUBSCRIBED')queueRefresh()});
+    // Realtime is an invalidation hint only. Authoritative polling remains
+    // necessary for missed events, private votes/groups, deletion and expiry.
+  }
+  function queueRefresh(){refreshAgain=true;if(!busy&&!refreshing)void refresh();}
+  async function fetchSnapshot(id,h,maxPages) {
+    const limit=h?200:50,fn=h?'postit_host_state':'postit_guest_state';
+    const base=await rpc(fn,{p_room:id,p_limit:limit});
+    const combined=[...(base.notes||[])];
+    let batch=base.notes||[],more=batch.length===limit;
+    for(let i=1;i<maxPages&&more&&base.question?.id;i++){
+      const tail=batch.at(-1);
+      const next=await rpc(fn,{p_room:id,p_question:base.question.id,p_before:tail.created_at,p_before_id:tail.id,p_limit:limit});
+      if(next.question?.id!==base.question.id || next.question?.workflow_mode!==base.question.workflow_mode ||
+        next.show_responses!==base.show_responses || next.participation_mode!==base.participation_mode || next.name_required!==base.name_required || next.question?.display_mode!==base.question.display_mode)throw serviceError('question_changed');
+      batch=next.notes||[];combined.push(...batch);more=batch.length===limit;
+    }
+    return {base,combined:[...new Map(combined.map(n=>[n.id,n])).values()],more};
+  }
+  async function refresh(force=false) {
+    if(!room||$('online').hidden)return;
+    if(refreshing||(!force&&busy)){refreshAgain=true;return;}
+    refreshing=true;refreshAgain=false;const g=generation,id=room,h=host;lastPoll=Date.now();
+    try {
+      const before=Date.now();
+      const {base,combined,more}=await fetchSnapshot(id,h,h?5:pages);
+      if(g!==generation||id!==room||$('online').hidden||document.hidden)return;
+      if(!base.question?.id)throw new Error('No active question. Wait for the facilitator.');
+      clockOffset=Date.parse(base.server_time)-(before+Date.now())/2;
+      if(!Number.isFinite(clockOffset))clockOffset=0;
+      if(Date.parse(base.expires_at)<=now())throw serviceError('room_unavailable');
+      if(!h&&base.name_required){stopRoom();accessView();$('guestNameWrap').hidden=false;status('This room now requires a name. Rejoin with your display name.');return;}
+      const changed=q()?.id && q().id!==base.question.id;
+      if(changed&&!h){
+        pages=1;
+        if(pending){hint('New question. Your previous submission may need confirmation. Retry or discard it before writing another.');}
+        else{$('reply').value='';hint('New question.');}
+      }
+      snapshot=base;notes=combined;hasMore=more;healthy=true;
+      if(h)renderHost();else renderGuest();
+      if(changed&&!h)status('The facilitator opened a new question.');
+      else if($('liveStatus').textContent.startsWith('Loading')||$('liveStatus').textContent.startsWith('Refresh failed'))status(h?'Live room connected.':'Joined room.');
+      if(h&&more)status('Showing the first 1,000 current ideas. Export and organise this subset only.');
+    }catch(e){
+      if(g!==generation)return;
+      clearBoard();if(!h&&pending)$('compose').hidden=false;status('Refresh failed: '+errorText(e));
+      if(['forbidden','room_unavailable','anonymous_session_required','PGRST202'].includes(e.code)){stopRoom();accessView();}
+    }finally{
+      refreshing=false;setControls();
+      if(refreshAgain&&!busy&&room&&g===generation){refreshAgain=false;setTimeout(()=>void refresh(),250);}
+    }
+  }
+  function drawQR() {
+    if(!host||!healthy||!snapshot?.joining_code)return;
+    const code=snapshot.joining_code;
+    $('joinNumber').textContent=code;
+    if(qrCode===code)return;$('qr').replaceChildren();
+    if(window.QRCode)try{new QRCode($('qr'),{text:joinLink(code),width:150,height:150,correctLevel:QRCode.CorrectLevel.M});qrCode=code;}catch{}
+  }
+  function joinLink(code){const url=new URL(location.pathname,location.origin);url.searchParams.set('join',code);return url.href;}
+  $('copyJoin').onclick=()=>run(async()=>{if(!healthy)return;try{await navigator.clipboard.writeText(joinLink(snapshot.joining_code));status('Join link copied.');}catch{prompt('Copy this join link',joinLink(snapshot.joining_code));}});
+  function boardAction(label,fn,locked=false){const b=btn(label,()=>run(fn));b.dataset.boardAction='true';b.dataset.locked=String(locked);b.disabled=locked||busy||!healthy;return b;}
+  function groupAction(action,group,newName=null,note=null){return rpc('postit_group',{...ctx(),p_action:action,p_group:group,p_new:newName,p_note:note}).then(()=>refresh(true));}
+  function makeCard(n,privateReview=false) {
+    const card=node('article','note');card.style.background=PALETTE[n.colour]||PALETTE.yellow;
+    card.append(node('div','idea-text',n.response_text));
+    if(n.display_name)card.append(node('small','attribution',n.display_name));
+    if(privateReview){
+      const actions=node('div','row');
+      if(n.moderation_status==='pending')actions.append(boardAction('Approve',async()=>{await update('notes',n.id,{moderation_status:'approved'});await refresh(true);}));
+      actions.append(boardAction('Reject',async()=>{await update('notes',n.id,{moderation_status:'rejected'});await refresh(true);}));
+      if(n.moderation_status==='held')card.append(node('small','','Held until reveal'));
+      card.append(actions);return card;
+    }
+    const phase=q()?.workflow_mode;
+    if(host){
+      const controls=node('div','row board-edit');
+      if(phase==='prioritise'||phase==='present')card.append(node('strong','vote-count',String(n.votes||0)+' votes'));
+      if(phase==='organise'){
+        card.draggable=true;card.ondragstart=e=>{e.dataTransfer.setData('text/plain',n.id);e.dataTransfer.effectAllowed='move'};
+        const select=node('select','group-choice');select.setAttribute('aria-label','Move idea to group');
+        for(const group of ['',...(q().board_groups||[])])select.add(new Option(group||'Ungrouped',group));
+        select.value=n.group||'';select.onchange=()=>run(()=>groupAction('move',select.value,null,n.id));controls.append(select);
+      }
+      controls.append(boardAction('Reject',async()=>{if(confirm('Remove this approved idea from the board?')){await update('notes',n.id,{moderation_status:'rejected'});await refresh(true);}}));
+      card.append(controls);
+    }else if(phase==='prioritise'){
+      const b=boardAction(n.voted?'✓ Voted — remove':'Vote',async()=>{
+        await rpc('postit_vote',{...ctx(),p_note:n.id,p_selected:!n.voted});await refresh(true);
+      },!n.voted&&snapshot.remaining_votes===0);
+      b.classList.toggle('selected-vote',!!n.voted);b.setAttribute('aria-pressed',String(!!n.voted));card.append(b);
+    }else if(phase==='present')card.append(node('strong','vote-count',String(n.votes||0)+' votes'));
+    return card;
+  }
+  function drawLanes(target,items) {
+    const groups=['',...(q()?.board_groups||[])],phase=q()?.workflow_mode;
+    target.replaceChildren();target.classList.toggle('lanes',groups.length>1);
+    if(!items.length&&groups.length===1){target.append(node('div','hint','No visible ideas yet.'));return;}
+    for(const group of groups){
+      const lane=node('div',groups.length>1?'lane':'');
+      const list=items.filter(n=>(n.group||'')===group||(!group&&!groups.includes(n.group||'')));
+      list.sort((a,b)=>phase==='present'?(b.votes||0)-(a.votes||0)||a.id.localeCompare(b.id):a.created_at.localeCompare(b.created_at)||a.id.localeCompare(b.id));
+      if(groups.length>1){
+        const heading=node('div','row');heading.append(node('h3','grow',(group||'Ungrouped')+' · '+list.length));
+        if(host&&phase==='organise'&&group){
+          const edit=node('div','row board-edit');edit.append(boardAction('Rename',async()=>{const n=prompt('Group name',group)?.trim();if(n&&n!==group)await groupAction('rename',group,n);}),boardAction('Dissolve',async()=>{if(confirm('Return these ideas to Ungrouped?'))await groupAction('remove',group);}));heading.append(edit);
+        }lane.append(heading);
+        if(host&&phase==='organise'){
+          lane.ondragover=e=>{e.preventDefault();lane.classList.add('over')};lane.ondragleave=e=>{if(!lane.contains(e.relatedTarget))lane.classList.remove('over')};
+          lane.ondrop=e=>{e.preventDefault();lane.classList.remove('over');const id=e.dataTransfer.getData('text/plain');if(items.some(n=>n.id===id))void run(()=>groupAction('move',group,null,id));};
+        }
+      }
+      const cards=node('div','cards');if(!list.length)cards.append(node('div','hint','No ideas in this group.'));else for(const n of list)cards.append(makeCard(n));
+      lane.append(cards);target.append(lane);
+    }
+  }
+  function renderHost(){
+    const question=q(),phase=question.workflow_mode,approved=notes.filter(n=>n.moderation_status==='approved'&&question.display_mode!=='hidden');
+    const waiting=notes.filter(n=>['pending','held'].includes(n.moderation_status));
+    $('liveTitle').textContent=question.question_text;$('screenPhase').textContent=TITLES[phase];
+    $('phaseHint').textContent=HINTS[phase];$('approvedCount').textContent=approved.length+' visible ideas'+(hasMore?' (first 1,000)':'');
+    $('pendingCount').textContent=waiting.length+' awaiting review · '+approved.length+' visible';
+    $('revealLive').hidden=question.display_mode!=='hidden';$('addLiveGroup').hidden=phase!=='organise';
+    $('pauseLive').hidden=phase!=='collect';$('startTimer').hidden=$('stopTimer').hidden=$('timerMinutes').hidden=$('timerLabel').hidden=phase!=='collect';
+    for(const b of $('workflow').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.phase===phase));
+    drawQR();
+    const sig=JSON.stringify([question.id,phase,question.display_mode,question.board_groups,notes]);
+    if(sig!==signature){signature=sig;drawLanes($('approved'),approved);$('review').replaceChildren(...waiting.map(n=>makeCard(n,true)));}
+    tick();
+  }
+  function renderGuest(){
+    const question=q(),phase=question.workflow_mode;
+    $('topicText').textContent=question.question_text;$('guestPhase').textContent=TITLES[phase];
+    $('compose').hidden=!collectionOpen()&&!pending;
+    $('moreIdeas').hidden=!hasMore||pages>=10||!snapshot.show_responses;
+    if(pending&&!collectionOpen() || pending&&pending.question!==question.id){
+      // Do not send a prior unanswered draft into a different question.
+      $('compose').hidden=false;
+      hint('Previous submission not confirmed. Retry the original idea to check its receipt. Edit only when starting a new submission.');
+    }else if(phase==='prioritise')hint(snapshot.remaining_votes+' of 3 votes remaining. Tap a voted idea to remove your vote.');
+    else if(phase==='present')hint('Voting has closed. Here are the results.');
+    else if(question.display_mode==='hidden')hint('Ideas remain hidden until the facilitator reveals them.');
+    else if(collectionOpen())hint('Your idea goes to the facilitator for review.');
+    else hint('Wait for the facilitator.');
+    const sig=JSON.stringify([question.id,phase,question.board_groups,snapshot.remaining_votes,notes]);
+    if(sig!==signature){signature=sig;if(snapshot.show_responses&&question.display_mode!=='hidden')drawLanes($('guestBoard'),notes);else $('guestBoard').replaceChildren();}
+    tick();
+  }
+  $('moreIdeas').onclick=()=>{if(pages<10){pages++;void refresh(true);}};
+  $('reply').oninput=$('noteColour').onchange=setControls;
+  $('sendLive').onclick=()=>run(async()=>{
+    const text=$('reply').value.trim(),colour=$('noteColour').value;
+    if(!text||text.length>500)throw new Error('Write an idea up to 500 characters.');
+    if(!pending||pending.text!==text||pending.colour!==colour){if(!collectionOpen())throw serviceError('question_unavailable');pending={room,question:q().id,text,colour,id:crypto.randomUUID()};}
+    const request=pending;$('reply').disabled=true;
+    try{
+      await rpc('submit_response',{p_room:request.room,p_question:request.question,p_submission:request.id,p_text:request.text,p_colour:request.colour});
+      pending=null;$('reply').value='';status('Idea received.');await refresh(true);
+    }catch(e){
+      if(['question_unavailable','submission_conflict','invalid_response','room_unavailable','anonymous_session_required'].includes(e.code))pending=null;
+      throw e;
+    }finally{$('reply').disabled=false;}
+  });
+  $('workflow').onclick=e=>{const phase=e.target.closest('[data-phase]')?.dataset.phase;if(!phase)return;void run(async()=>{
+    if(['prioritise','present'].includes(phase)&&q().display_mode==='hidden')throw serviceError('reveal_or_new_question_required');
+    if(['prioritise','present'].includes(phase)&&!confirm('Share approved ideas with participants and switch to '+TITLES[phase]+'?'))return;
+    await rpc('postit_phase',{...ctx(),p_mode:phase});await refresh(true);
+  });};
+  $('pauseLive').onclick=()=>run(async()=>{await rpc('postit_collection',{...ctx(),p_open:!collectionOpen()});await refresh(true);});
+  $('revealLive').onclick=()=>run(async()=>{if(confirm('Reveal all held ideas simultaneously? This permanently closes this question to new submissions.')){await rpc('postit_reveal',ctx());await refresh(true);}});
+  $('startTimer').onclick=()=>run(async()=>{const m=Number($('timerMinutes').value);if(!Number.isInteger(m)||m<1||m>60)throw new Error('Choose 1–60 whole minutes.');await rpc('postit_timer',{...ctx(),p_seconds:m*60});await refresh(true);});
+  $('stopTimer').onclick=()=>run(async()=>{await rpc('postit_timer',{...ctx(),p_seconds:0});await refresh(true);});
+  $('addLiveGroup').onclick=()=>run(async()=>{const n=prompt('Group name')?.trim();if(n)await groupAction('add','',n);});
+  $('nextRound').onclick=()=>run(async()=>{
+    const text=prompt('New question (current question will close)')?.trim();if(!text)return;if(text.length>2000)throw new Error('Limit questions to 2,000 characters.');
+    const hidden=confirm('Use simultaneous reveal for this question? Cancel selects review-before-showing.');
+    await rpc('postit_next_question',{p_room:room,p_text:text,p_display:hidden?'hidden':'moderated'});await refresh(true);
+  });
+  $('project').onclick=async()=>{try{await $('screen').requestFullscreen()}catch{status('Full screen unavailable. Keep the review queue private.');}};
+  $('copyApproved').onclick=()=>run(async()=>{
+    if($('questions').dataset.dirty)throw new Error('Save your local question edits first.');
+    if(!confirm('Copy approved ideas, groups and vote totals into this browser’s local board? Names are omitted.'))return;
+    const approved=notes.filter(n=>n.moderation_status==='approved'&&!state.notes.some(x=>x.id===n.id));
+    if(!approved.length)throw new Error('No new approved ideas.');
+    let i=state.questions.indexOf(q().question_text);if(i<0)i=state.questions.push(q().question_text)-1;
+    historyStack.length=0;state.groups??={};state.groups[i]=[...new Set([...(state.groups[i]||[]),...(q().board_groups||[])])];
+    state.index=i;state.notes.push(...approved.map(n=>({id:n.id,q:i,text:n.response_text,name:'',group:n.group||'',votes:n.votes||0})));
+    mode='host';save();swap(false);clearBoard();
+  });
+  $('exportLive').onclick=()=>run(async()=>{
+    const csvEscape=v=>'"'+String(v??'').replace(/^[\s]*[=+@-]/,"'$&").replaceAll('"','""')+'"';
+    const rows=[['Question','Idea','Name','Group','Votes'],...notes.filter(n=>n.moderation_status==='approved').map(n=>[q().question_text,n.response_text,n.display_name,n.group,n.votes])];
+    const url=URL.createObjectURL(new Blob(['\ufeff',rows.map(r=>r.map(csvEscape).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+    const a=document.createElement('a');a.href=url;a.download='postit3k-live-results.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  });
+  $('leave').onclick=()=>run(async()=>{
+    if(host&&!confirm('Leave this room open? You can sign in again and resume it.'))return;
+    stopRoom();accessView();await result(client.auth.signOut({scope:'local'}));resetCaptcha();history.replaceState(null,'',location.pathname);status('Left room.');
+  });
+  $('closeLive').onclick=()=>run(async()=>{
+    if(!confirm('End this room permanently? Participants will lose access. Export approved results before closing.'))return;
+    await update('rooms',room,{status:'closed'});stopRoom();$('access').hidden=true;$('roomSetup').hidden=false;await roomList();status('Room ended.');
+  });
+  setInterval(()=>{tick();if(room&&!busy&&!document.hidden&&shown('online')&&Date.now()-lastPoll>=Math.max(5000,host?5000:pages*2500))void refresh();},1000);
+  window.addEventListener('focus',()=>{if(room)queueRefresh();});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden&&room)clearBoard();else if(room)queueRefresh();});
+  const incoming=new URLSearchParams(location.search).get('join');
+  if(/^\d{6}$/.test(incoming||'')){$('code').value=incoming;$('liveBtn').click();}
+})();
