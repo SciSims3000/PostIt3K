@@ -61,7 +61,9 @@
   });
   function setControls() {
     const compatible=session?.user && (host ? session.user.is_anonymous!==true : session.user.is_anonymous===true);
-    $('connect').disabled=busy||!client||(!compatible&&!token);
+    const valid=host?(compatible||($('mail').value.trim()&&$('pass').value)):/^\d{6}$/.test($('code').value.trim());
+    $('connect').disabled=busy||!client||(!compatible&&!token)||!valid;
+    $('backLocal').disabled=$('changeAccount').disabled=busy;
     $('asHost').disabled=$('asGuest').disabled=busy;
     $('createLive').disabled=busy;
     $('sendLive').disabled=busy||(!collectionOpen()&&!retryReady())||snapshot?.name_required;
@@ -79,13 +81,22 @@
   }
   function role(h) {
     host=h;$('hostFields').hidden=!h;$('joinFields').hidden=h;
-    $('connect').textContent=h?'Sign in as facilitator':'Join room';
-    $('asGuest').setAttribute('aria-pressed',String(!h));$('asHost').setAttribute('aria-pressed',String(h));
+    const compatible=session?.user && (h?session.user.is_anonymous!==true:session.user.is_anonymous===true);
+    $('accessTitle').textContent=h?'Facilitator sign-in':'Join a session';
+    $('accessIntro').textContent=h?'Sign in with your enrolled PostIt3K facilitator account.':'Enter the six-digit code shown by your facilitator. No account needed.';
+    $('connect').textContent=h?(compatible?'Continue as facilitator':'Sign in'):'Join session';
+    $('hostFields').hidden=!h||compatible;
+    $('changeAccount').hidden=!h||!compatible;
     setControls();
   }
   function swap(live) {
-    $('local').hidden=live;$('online').hidden=!live;
+    $('home').hidden=true;$('local').hidden=live;$('online').hidden=!live;
     for(const id of ['guestTab','hostTab','liveBtn'])$(id).hidden=live;
+  }
+  function homeView() {
+    $('pass').value='';$('home').hidden=false;$('local').hidden=$('online').hidden=true;
+    for(const id of ['guestTab','hostTab','liveBtn'])$(id).hidden=true;
+    status('');$('welcomeTitle').focus();
   }
   function clearBoard() {
     healthy=false;signature='';snapshot=null;notes=[];
@@ -102,8 +113,8 @@
     subscription=null;clearBoard();$('hosting').hidden=true;$('sendBox').hidden=true;$('leave').hidden=true;
     $('reply').value='';$('guestName').value='';$('guestNameWrap').hidden=true;
   }
-  function accessView() { $('access').hidden=false;$('roomSetup').hidden=true;$('leave').hidden=true; }
-  function showRoom(h) { $('access').hidden=true;$('roomSetup').hidden=true;$('hosting').hidden=!h;$('sendBox').hidden=h;$('leave').hidden=false; }
+  function accessView() { $('access').hidden=false;$('roomSetup').hidden=true;$('leave').hidden=true;$('backLocal').hidden=false; }
+  function showRoom(h) { $('access').hidden=true;$('roomSetup').hidden=true;$('hosting').hidden=!h;$('sendBox').hidden=h;$('leave').hidden=false;$('backLocal').hidden=true; }
   function resetCaptcha() {
     token='';if(widget!==undefined&&window.turnstile)try{turnstile.reset(widget)}catch{}setControls();
   }
@@ -134,14 +145,15 @@
       client.auth.onAuthStateChange((event,s)=>{
         session=s;
         if(event==='SIGNED_OUT'){stopRoom();accessView();status('Signed out.');}
+        if(!room&&shown('access'))role(host);
         setControls();
       });
       window.initCaptcha=()=>{widget=turnstile.render('#captcha',{sitekey:CONFIG.captcha,
-        callback:t=>{token=t;setControls();if(!room)status('Security check ready.');},
-        'expired-callback':()=>{token='';setControls();if(!room)status('Security check expired. Please try again.');},
-        'error-callback':()=>{token='';setControls();if(!room)status('Security check failed. Reload or use the local board.');}})};
-      status(session?'Existing tab session available.':'Complete the security check.');
-      setControls();
+        callback:t=>{token=t;setControls();$('captchaStatus').textContent='Security check complete.';},
+        'expired-callback':()=>{token='';setControls();$('captchaStatus').textContent='Security check expired. Please try again.';},
+        'error-callback':()=>{token='';setControls();$('captchaStatus').textContent='Security check failed. Reload or use the local board.';}})};
+      status('');role(host);
+      $('captchaStatus').textContent='Complete the security check.';
       await loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?onload=initCaptcha&render=explicit');
     })();
     try{await init}catch(e){init=null;status(errorText(e));throw e}
@@ -153,15 +165,27 @@
     catch(e){status(errorText(e));}
     finally{busy=false;setControls();if(refreshAgain)void refresh();}
   }
-  $('asHost').onclick=()=>role(true);
-  $('asGuest').onclick=()=>role(false);
-  $('backLocal').onclick=()=>{$('pass').value='';swap(false);clearBoard();};
-  $('liveBtn').onclick=async()=>{
+  async function openRoute(h) {
+    if(room&&host!==h){
+      if(!confirm('Leave the current room open and switch roles?'))return;
+      stopRoom();
+    }
     swap(true);
-    if(room){await refresh();return;}
-    if(!init){role(false);$('topic').value=state.questions[state.index];}
+    if(room){showRoom(host);await refresh();return;}
+    accessView();status('');$('pass').value='';role(h);
+    $('guestNameWrap').hidden=true;
+    $('accessTitle').focus();
     try{await initialise()}catch{}
-  };
+  }
+  $('asHost').onclick=()=>openRoute(true);
+  $('asGuest').onclick=()=>openRoute(false);
+  $('openLocal').onclick=()=>{swap(false);render();};
+  $('backLocal').onclick=()=>{if(!room)homeView();};
+  $('liveBtn').onclick=homeView;
+  for(const id of ['code','mail','pass'])$(id).addEventListener('input',setControls);
+  for(const id of ['code','mail','pass','guestName'])$(id).addEventListener('keydown',e=>{
+    if(e.key==='Enter'&&!$('connect').disabled){e.preventDefault();$('connect').click();}
+  });
   async function authenticate() {
     const same=session?.user && (host? session.user.is_anonymous!==true : session.user.is_anonymous===true);
     if(same)return;
@@ -215,7 +239,7 @@
     const code=$('code').value.trim();
     if(!host&&!/^\d{6}$/.test(code))throw new Error('Enter exactly six digits.');
     status('Connecting…');await authenticate();
-    if(host){$('access').hidden=true;$('roomSetup').hidden=false;status('Signed in. Room creation requires an enrolled facilitator account.');await roomList();return;}
+    if(host){await roomList();$('access').hidden=true;$('roomSetup').hidden=false;status('Signed in.');$('topic').focus();return;}
     let joined;
     try{joined=await rpc('join_room',{p_code:code,p_display_name:$('guestName').value.trim()||null});}
     catch(e){if(e.code==='display_name_required_max_80'){$('guestNameWrap').hidden=false;$('guestName').focus();}throw e;}
@@ -226,7 +250,7 @@
     const r=await rpc('postit_create_board',{p_text:text,p_identity:$('liveIdentity').value,p_display:$('roundStyle').value});
     await enter(r.room_id,true);
   });
-  $('signOut').onclick=()=>run(async()=>{await result(client.auth.signOut({scope:'local'}));stopRoom();accessView();resetCaptcha();});
+  $('signOut').onclick=$('changeAccount').onclick=()=>run(async()=>{await result(client.auth.signOut({scope:'local'}));stopRoom();accessView();resetCaptcha();role(host);status('Signed out.');});
   async function enter(id,h) {
     stopRoom();host=h;room=id;showRoom(h);status('Loading room…');
     if(h)subscribe(id);
@@ -454,5 +478,5 @@
   window.addEventListener('focus',()=>{if(room)queueRefresh();});
   document.addEventListener('visibilitychange',()=>{if(document.hidden&&room)clearBoard();else if(room)queueRefresh();});
   const incoming=new URLSearchParams(location.search).get('join');
-  if(/^\d{6}$/.test(incoming||'')){$('code').value=incoming;$('liveBtn').click();}
+  if(/^\d{6}$/.test(incoming||'')){$('code').value=incoming;void openRoute(false);}
 })();

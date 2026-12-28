@@ -11,8 +11,9 @@ undo, fullscreen and CSV export are retained. Local mode shares data only across
 tabs in the same browser and origin. It is not a secure network room.
 
 ## Live room
-Select **Live room**, host with an enrolled permanent facilitator account, or join
-using the server-issued six-digit code/QR link. Participants use an anonymous
+Choose **Start a session** with an enrolled permanent facilitator account, or
+**Join a session** using the server-issued six-digit code/QR link. The local
+board remains a separate, clearly labelled choice. Participants use an anonymous
 Supabase Auth identity (a self-chosen name is additionally required in named
 rooms). Authentication is stored only in the current tab's session storage.
 Use non-sensitive test ideas only until the hosted security and retention checks
@@ -35,7 +36,7 @@ authoritative polling. No participant direct table access is added.
 ## Release verification
 See [Phase 1 security review](supabase/PHASE1.md) and
 [Phase 2 workflow and release gates](supabase/PHASE2.md). The release candidate
-requires both migrations. Do not deploy it ahead of the database or disable
+requires the three migrations. Do not deploy it ahead of the database or disable
 CAPTCHA, RLS or retention controls to make a test pass.
 
 Tests: `node --check live-room.js`, `python supabase/tests/check_transitions.py`,
@@ -60,3 +61,6 @@ Realtime delivery. Hosted multi-device testing remains a separate release gate.
   the existing seven-day retention rule.
 - Requires the additive facilitator-tools migration after Phase 2. Do not
   deploy until the hosted configuration and real-device test gates pass.
+
+## RC3 welcome and access
+The existing application now opens on a two-choice welcome screen, with a separate local board option. Direct QR links skip the welcome screen. Facilitator sign-in and participant joining have separate focused fields; advanced session settings are collapsed by default. No backend or permission changes.
