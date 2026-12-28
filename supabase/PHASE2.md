@@ -155,3 +155,16 @@ sharing disabled; notes, held/pending moderation, groups and votes remain
 intact. Future prompts appear in the authenticated owner snapshot only.
 The same room code and membership continue for each round. The owner may
 explicitly share approved results by switching to Present.
+
+## Local Supabase release gate
+The CI-only integration job copies the four migrations into a temporary
+loopback Supabase CLI project. PostgreSQL 17, Auth, PostgREST and Realtime are
+real local services, not simulated JWT claims. Only synthetic accounts are
+created. No Supabase link, access token, hosted database URL, or deployment
+command is used. The test verifies password and anonymous authentication,
+anonymous refresh, private schema rejection, owner and guest permissions,
+actual INSERT delivery restricted to the owner with no private identifiers,
+reveal, voting, planned rounds, server expiry and fresh retained exports.
+CAPTCHA is disabled only in the disposable local fixture; hosted CAPTCHA
+and hostname verification remain separate requirements. The original
+browser and concurrent PostgreSQL tests continue independently.

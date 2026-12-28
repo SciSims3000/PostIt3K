@@ -74,3 +74,7 @@ same room and membership. Revisiting starts in Organise, with collection,
 timer and participant sharing off; existing notes, groups and votes are
 preserved. Explicitly select Present to share earlier approved results.
 Future prompts are owner-only. A separate additive migration is required.
+
+The additional disposable Supabase CI job tests real local Auth, PostgREST
+and Realtime separately from the mocked browser and concurrent SQL harnesses.
+Its configuration is test-only and must never be linked to production.

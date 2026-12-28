@@ -43,3 +43,37 @@ jobs:
       - run: python -m pip install 'psycopg[binary]>=3,<4'
       - run: python supabase/tests/check_transitions.py
       - run: python tests/workflow_db.py
+  supabase-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v3
+        with:
+          version: '2.84.2'
+      - name: Prepare disposable Supabase
+        run: |
+          mkdir -p "$RUNNER_TEMP/postit3k-local/supabase"
+          cp tests/supabase-local.toml "$RUNNER_TEMP/postit3k-local/supabase/config.toml"
+          cp -r supabase/migrations "$RUNNER_TEMP/postit3k-local/supabase/"
+          echo "POSTIT3K_LOCAL_DIR=$RUNNER_TEMP/postit3k-local" >> "$GITHUB_ENV"
+          echo "POSTIT3K_LOCAL_TEST=disposable" >> "$GITHUB_ENV"
+      - name: Start loopback stack and apply migrations
+        run: |
+          cd "$POSTIT3K_LOCAL_DIR"
+          supabase start -x studio,imgproxy,storage-api,edge-runtime,logflare,vector,supavisor,postgres-meta,mailpit > "$RUNNER_TEMP/supabase-start.log" 2>&1 || { tail -n 45 "$RUNNER_TEMP/supabase-start.log"; exit 1; }
+      - name: Install fixture-only dependencies
+        run: |
+          npm install --no-save --no-package-lock @supabase/supabase-js@2.49.4 ws@8.18.3
+          command -v psql || { sudo apt-get update && sudo apt-get install -y postgresql-client; }
+      - run: node tests/supabase_integration.mjs
+      - name: Stop disposable Supabase
+        if: always()
+        run: |
+          if [ -n "$POSTIT3K_LOCAL_DIR" ] && [ -d "$POSTIT3K_LOCAL_DIR" ]; then
+            cd "$POSTIT3K_LOCAL_DIR"
+            supabase stop --no-backup
+          fi
