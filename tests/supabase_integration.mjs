@@ -14,8 +14,8 @@ const base = new URL(status.API_URL);
 assert(['localhost','127.0.0.1'].includes(base.hostname) && base.port==='54321' && base.protocol==='http:','Local API only');
 const key=status.ANON_KEY||status.PUBLISHABLE_KEY;
 assert(key,'Local public test key unavailable');
-const api=base.origin;
-const make=()=>createClient(api,key,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},realtime:{transport:WebSocket}});
+const api='http://127.0.0.1:'+base.port;
+const make=()=>createClient(api,key,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},realtime:{transport:WebSocket,timeout:30000}});
 const sql=statement=>execFileSync('psql',['-X','-h','127.0.0.1','-p','54322','-U','postgres','-d','postgres','-v','ON_ERROR_STOP=1','-Atc',statement],{env:{...process.env,PGPASSWORD:'postgres',PGCONNECT_TIMEOUT:'5'},encoding:'utf8'}).trim();
 const uuid=id=>{assert(/^[0-9a-f-]{36}$/i.test(id));return "'"+id+"'::uuid"};
 const verify=(r,label)=>{if(r.error)throw new Error(label+': '+(r.error.code||r.error.message));return r.data;};
@@ -63,15 +63,19 @@ try {
     await c.realtime.setAuth(session.access_token);
     const channel=c.channel('fixture-'+label+'-'+randomUUID()).on('postgres_changes',{event:'INSERT',schema:'public',table:'notes',filter:'room_id=eq.'+r.room_id},payload=>events[label].push(payload.new));
     await new Promise((resolve,reject)=>{
-      const timeout=setTimeout(()=>reject(new Error(label+' subscription timeout')),20000);
-      channel.subscribe(state=>{
+      const timeout=setTimeout(()=>reject(new Error(label+' subscription timeout')),35000);
+      channel.subscribe((state,error)=>{
         if(state==='SUBSCRIBED'){clearTimeout(timeout);resolve();}
-        else if(['CHANNEL_ERROR','TIMED_OUT','CLOSED'].includes(state)){clearTimeout(timeout);reject(new Error(label+' subscription: '+state));}
+        else if(['CHANNEL_ERROR','TIMED_OUT','CLOSED'].includes(state)){clearTimeout(timeout);reject(new Error(label+' subscription: '+state+' ('+(error?.name||'no error type')+')'));}
       });
     });
   }
   // The three clients subscribe to the same room; only the owner should get data.
-  await Promise.all([subscribe(owner.c,'owner'),subscribe(other.c,'other'),subscribe(b,'guest')]);
+  console.log('PASS: authentication, refresh and PostgREST prechecks');
+  // Start one channel at a time to avoid a cold tenant startup race.
+  await subscribe(owner.c,'owner');
+  console.log('PASS: owner subscribed');
+  await Promise.all([subscribe(other.c,'other'),subscribe(b,'guest')]);
   const receipt=await rpc(a,'submit_response',{...ctx,p_submission:randomUUID(),p_text:'Disposable note',p_colour:'yellow'});
   assert(receipt.note_id);
   const deadline=Date.now()+20000;

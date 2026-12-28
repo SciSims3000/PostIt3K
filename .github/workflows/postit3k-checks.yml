@@ -70,6 +70,13 @@ jobs:
           npm install --no-save --no-package-lock @supabase/supabase-js@2.49.4 ws@8.18.3
           command -v psql || { sudo apt-get update && sudo apt-get install -y postgresql-client; }
       - run: node tests/supabase_integration.mjs
+      - name: Diagnose failed local Realtime transport
+        if: failure()
+        run: |
+          docker ps --format '{{.Names}} {{.Status}}'
+          for container in $(docker ps --format '{{.Names}}' | grep -E 'realtime.*postit3k-ci' || true); do
+            docker logs --tail 80 "$container" 2>&1 | sed -E 's/eyJ[A-Za-z0-9_.-]+/[redacted-test-token]/g'
+          done
       - name: Stop disposable Supabase
         if: always()
         run: |
