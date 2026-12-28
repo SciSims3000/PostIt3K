@@ -5,7 +5,6 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
-import WebSocket from 'ws';
 
 if (process.env.CI !== 'true' || process.env.POSTIT3K_LOCAL_TEST !== 'disposable' || !process.env.POSTIT3K_LOCAL_DIR)
   throw new Error('Refusing to run outside explicitly disposable CI.');
@@ -15,7 +14,7 @@ assert(['localhost','127.0.0.1'].includes(base.hostname) && base.port==='54321' 
 const key=status.ANON_KEY||status.PUBLISHABLE_KEY;
 assert(key,'Local public test key unavailable');
 const api='http://127.0.0.1:'+base.port;
-const make=()=>createClient(api,key,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},realtime:{transport:WebSocket,timeout:30000}});
+const make=()=>createClient(api,key,{auth:{persistSession:false,autoRefreshToken:false,detectSessionInUrl:false},realtime:{timeout:30000,params:{log_level:"info"},logger:(kind)=>{if(kind==="transport")console.log("Realtime transport event");}}});
 const sql=statement=>execFileSync('psql',['-X','-h','127.0.0.1','-p','54322','-U','postgres','-d','postgres','-v','ON_ERROR_STOP=1','-Atc',statement],{env:{...process.env,PGPASSWORD:'postgres',PGCONNECT_TIMEOUT:'5'},encoding:'utf8'}).trim();
 const uuid=id=>{assert(/^[0-9a-f-]{36}$/i.test(id));return "'"+id+"'::uuid"};
 const verify=(r,label)=>{if(r.error)throw new Error(label+': '+(r.error.code||r.error.message));return r.data;};
@@ -73,18 +72,29 @@ try {
   // The three clients subscribe to the same room; only the owner should get data.
   console.log('PASS: authentication, refresh and PostgREST prechecks');
   // Start one channel at a time to avoid a cold tenant startup race.
-  await subscribe(owner.c,'owner');
-  console.log('PASS: owner subscribed');
-  await Promise.all([subscribe(other.c,'other'),subscribe(b,'guest')]);
+  let realtimeFailure;
+  try {
+    await subscribe(owner.c,'owner');
+    console.log('PASS: owner subscribed');
+    await Promise.all([subscribe(other.c,'other'),subscribe(b,'guest')]);
+  } catch (error) {
+    realtimeFailure=error;
+    console.error('Realtime connection failed; continuing separate RPC checks:',error.message);
+  }
   const receipt=await rpc(a,'submit_response',{...ctx,p_submission:randomUUID(),p_text:'Disposable note',p_colour:'yellow'});
   assert(receipt.note_id);
-  const deadline=Date.now()+20000;
-  while(!events.owner.length && Date.now()<deadline)await sleep(200);
-  assert.equal(events.owner.length,1,'actual owner Realtime INSERT received');
-  const payload=events.owner[0];assert.equal(payload.response_text,'Disposable note');
-  for(const col of ['participant_id','submission_id','user_id'])assert(!(col in payload),'private column in realtime payload: '+col);
-  await sleep(1200);
-  assert.equal(events.other.length,0,'other owner realtime isolation');assert.equal(events.guest.length,0,'guest realtime isolation');
+  if (!realtimeFailure) {
+    try {
+      const deadline=Date.now()+20000;
+      while(!events.owner.length && Date.now()<deadline)await sleep(200);
+      assert.equal(events.owner.length,1,'actual owner Realtime INSERT received');
+      const payload=events.owner[0];assert.equal(payload.response_text,'Disposable note');
+      for(const col of ['participant_id','submission_id','user_id'])assert(!(col in payload),'private column in realtime payload: '+col);
+      await sleep(1200);
+      assert.equal(events.other.length,0,'other owner realtime isolation');assert.equal(events.guest.length,0,'guest realtime isolation');
+      console.log('PASS: actual owner-only Realtime INSERT and private column isolation');
+    } catch(error) { realtimeFailure=error; console.error('Realtime assertion failed; continuing separate RPC checks:',error.message); }
+  }
   assert.deepEqual((await rpc(b,'postit_guest_state',{p_room:r.room_id})).notes,[],'held response private');
   assert.equal((await rpc(owner.c,'postit_reveal',{...ctx,p_share:true})).revealed,1);
   assert.equal((await rpc(b,'postit_guest_state',{p_room:r.room_id})).notes.length,1);
@@ -106,7 +116,8 @@ try {
   assert.equal((await rpc(b,'submit_response',{...ctx,p_submission:randomUUID(),p_text:'Expired',p_colour:'yellow'})).error,'room_unavailable');
   assert.equal((await rpc(owner.c,'postit_export_room',{p_room:r.room_id})).rows.length,1,'retention remains accessible');
   assert.equal(JSON.parse(sql("select postit3k_private.cleanup()")).rooms_removed,0,'cleanup retains fresh expired room');
-  console.log('PASS: real local Auth, password/anonymous login and refresh, PostgREST private schema rejection, role isolation, Realtime payload/room isolation, moderation, vote, plan, expiry and retention.');
+  console.log('PASS: real local Auth, password/anonymous login and refresh, PostgREST private schema rejection, role isolation, moderation, vote, plan, expiry and retention.');
+  if(realtimeFailure)throw realtimeFailure;
 } finally {
   await Promise.allSettled(clients.map(c=>c.removeAllChannels()));
 }
