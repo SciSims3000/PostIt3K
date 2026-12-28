@@ -36,7 +36,7 @@ authoritative polling. No participant direct table access is added.
 ## Release verification
 See [Phase 1 security review](supabase/PHASE1.md) and
 [Phase 2 workflow and release gates](supabase/PHASE2.md). The release candidate
-requires the three migrations. Do not deploy it ahead of the database or disable
+requires all four migrations. Do not deploy it ahead of the database or disable
 CAPTCHA, RLS or retention controls to make a test pass.
 
 Tests: `node --check live-room.js`, `python supabase/tests/check_transitions.py`,
@@ -64,3 +64,13 @@ Realtime delivery. Hosted multi-device testing remains a separate release gate.
 
 ## RC3 welcome and access
 The existing application now opens on a two-choice welcome screen, with a separate local board option. Direct QR links skip the welcome screen. Facilitator sign-in and participant joining have separate focused fields; advanced session settings are collapsed by default. No backend or permission changes.
+
+## RC4 question planner
+Prepare up to 30 questions when creating a session, one additional prompt per
+line. They are stored server-side as closed planned rounds and use the chosen
+collection style. During a session, add more planned questions or start a
+new question immediately. Previous, Next and the question selector keep the
+same room and membership. Revisiting starts in Organise, with collection,
+timer and participant sharing off; existing notes, groups and votes are
+preserved. Explicitly select Present to share earlier approved results.
+Future prompts are owner-only. A separate additive migration is required.

@@ -127,3 +127,31 @@ competing for 30 places, parallel submissions with exact receipt retries,
 participant, exactly 90 accepted), retained export, and actual server-clock
 room expiry. This measures database correctness, not real network latency,
 Supabase Auth, or Realtime throughput. No real student data or hosted keys.
+
+## Hosted Phase 1 verification — 28/12/2026
+Bill verified the existing hosted schema on PostgreSQL 17.12, RLS enabled on
+all four application tables, no unauthenticated or broad notes SELECT grant,
+no participant/submission ID column grants, and INSERT/UPDATE-only Realtime.
+Two pre-existing rooms and one existing facilitator were present. Cron was
+not installed. The v0.3 workflow and export objects were absent. Through
+the existing development authentication page, Bill authenticated a facilitator
+and an anonymous participant, created a synthetic room, joined by six-digit
+code, observed participant room creation denied, submitted a note from a
+phone and confirmed live board delivery on the Mac. The precise event vs
+polling path was not captured. After an administrator shortened only the
+synthetic room's expiry, the participant reported room unavailable.
+No application migration or production frontend deployment occurred.
+Private Data API exposure, actual Realtime payload isolation and scheduled
+retention remain unverified. This evidence is Phase 1 only, not RC4.
+
+## RC4 question plan
+Apply the planner migration only after all three prior migrations. Existing
+questions are considered started. New preplanned prompts remain closed until
+the owner explicitly activates them. Up to 30 total questions are supported by
+the planner and immediate new-question RPCs. Previous/next/select operations
+lock the room, reject stale expected active IDs and reject cross-room targets.
+A revisit starts Organise with collection closed, no deadline and participant
+sharing disabled; notes, held/pending moderation, groups and votes remain
+intact. Future prompts appear in the authenticated owner snapshot only.
+The same room code and membership continue for each round. The owner may
+explicitly share approved results by switching to Present.

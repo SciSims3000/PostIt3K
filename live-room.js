@@ -44,6 +44,8 @@
     anonymous_session_required:'Join as a participant before submitting.',
     invalid_response:'Write an idea of 1–500 characters.',
     organise_required:'Switch to Organise to edit groups.',
+    invalid_plan:'Enter up to 29 additional questions, each 1–2,000 characters.',
+    question_limit:'This session has reached its 30-question limit.',
     export_limit:'This room has more than 5,000 approved ideas; no partial export was downloaded.'
   })[e.code||e.message] || (e.code==='PGRST202'?'The live database has not been upgraded to this release. Use the local board.':e.message||'Connection failed.');
   function serviceError(code,message){const e=new Error(message||code);e.code=code;return e}
@@ -76,6 +78,12 @@
     $('startTimer').disabled||=q()?.workflow_mode!=='prioritise'&&(q()?.workflow_mode!=='collect'||q()?.submission_status!=='open'||!!q()?.revealed_at);
     $('stopTimer').disabled||=!q()?.timer_ends_at;
     $('addLiveGroup').disabled||=q()?.workflow_mode!=='organise';
+    const rounds=snapshot?.rounds||[],index=rounds.findIndex(x=>x.id===q()?.id);
+    $('previousRound').disabled=!active||index<=0;
+    $('followingRound').disabled=!active||index<0||index>=rounds.length-1;
+    $('roundSelect').disabled=!active;
+    $('goRound').disabled=!active||!$('roundSelect').value||$('roundSelect').value===q()?.id;
+    $('addPlanned').disabled=$('nextRound').disabled=!active||rounds.length>=30;
     $('moreIdeas').disabled=busy||refreshing||!healthy;
     for(const b of document.querySelectorAll('[data-board-action]')) b.disabled=busy||!healthy||b.dataset.locked==='true'||(!host&&q()?.workflow_mode==='prioritise'&&timeLeft()===0);
   }
@@ -101,6 +109,7 @@
   function clearBoard() {
     healthy=false;signature='';snapshot=null;notes=[];
     $('approved').replaceChildren();$('review').replaceChildren();$('guestBoard').replaceChildren();
+    $('roundSelect').replaceChildren();$('roundPosition').textContent='Question';$('screenRound').textContent='';
     for(const id of ['joinedStat','submittedStat','reviewStat','approvedStat'])$(id).textContent='—';
     for(const id of ['liveTitle','topicText','hostTimer','guestTimer','approvedCount','pendingCount','screenPhase','guestPhase','joinNumber'])$(id).textContent='';
     $('qr').replaceChildren();qrCode='';$('moreIdeas').hidden=true;
@@ -247,8 +256,10 @@
   });
   $('createLive').onclick=()=>run(async()=>{
     const text=$('topic').value.trim();if(!text||text.length>2000)throw new Error('Enter a question up to 2,000 characters.');
-    const r=await rpc('postit_create_board',{p_text:text,p_identity:$('liveIdentity').value,p_display:$('roundStyle').value});
-    await enter(r.room_id,true);
+    const more=$('plannedQuestions').value.split(/\r?\n/).map(t=>t.trim()).filter(Boolean);
+    if(more.length>29||more.some(t=>t.length>2000))throw serviceError('invalid_plan');
+    const r=await rpc('postit_create_planned_board',{p_text:text,p_identity:$('liveIdentity').value,p_display:$('roundStyle').value,p_more:more});
+    $('plannedQuestions').value='';await enter(r.room_id,true);
   });
   $('signOut').onclick=$('changeAccount').onclick=()=>run(async()=>{await result(client.auth.signOut({scope:'local'}));stopRoom();accessView();resetCaptcha();role(host);status('Signed out.');});
   async function enter(id,h) {
@@ -379,7 +390,19 @@
       lane.append(cards);target.append(lane);
     }
   }
+  function renderRounds(){
+    const rounds=snapshot.rounds||[],index=rounds.findIndex(x=>x.id===q()?.id),sel=$('roundSelect');
+    const sig=JSON.stringify(rounds);
+    if(sel.dataset.signature!==sig||!sel.options.length){
+      const before=sel.value;sel.replaceChildren();
+      for(const [i,r] of rounds.entries())sel.add(new Option((i+1)+'. '+r.question_text+(r.planned?' (planned)':''),r.id));
+      sel.dataset.signature=sig;sel.value=rounds.some(r=>r.id===before)?before:q()?.id;
+    }
+    if(sel.dataset.active!==q()?.id){sel.dataset.active=q()?.id;sel.value=q()?.id;}
+    $('roundPosition').textContent=$('screenRound').textContent=index>=0?'Question '+(index+1)+' of '+rounds.length:'Question';
+  }
   function renderHost(){
+    renderRounds();
     const question=q(),phase=question.workflow_mode,approved=notes.filter(n=>n.moderation_status==='approved'&&question.display_mode!=='hidden');
     const waiting=notes.filter(n=>['pending','held'].includes(n.moderation_status));
     $('liveTitle').textContent=question.question_text;$('screenPhase').textContent=TITLES[phase];
@@ -437,6 +460,22 @@
   $('startTimer').onclick=()=>run(async()=>{const m=Number($('timerMinutes').value);if(!Number.isInteger(m)||m<1||m>60)throw new Error('Choose 1–60 whole minutes.');await rpc('postit_timer',{...ctx(),p_seconds:m*60});await refresh(true);});
   $('stopTimer').onclick=()=>run(async()=>{await rpc('postit_timer',{...ctx(),p_seconds:0});await refresh(true);});
   $('addLiveGroup').onclick=()=>run(async()=>{const n=prompt('Group name')?.trim();if(n)await groupAction('add','',n);});
+  async function switchRound(target){
+    const r=(snapshot?.rounds||[]).find(x=>x.id===target);
+    if(!r||r.id===q()?.id)return;
+    const current=q().id;
+    if(!confirm((r.planned?'Start':'Revisit')+' this question? The current question closes. '+(r.planned?'Participants can submit ideas to the new question.':'Previous responses and votes stay saved; sharing and voting stay off until you explicitly enable them.')))return;
+    await rpc('postit_select_question',{p_room:room,p_current:current,p_target:r.id});await refresh(true);
+  }
+  $('roundSelect').onchange=setControls;
+  $('goRound').onclick=()=>run(()=>switchRound($('roundSelect').value));
+  function adjacent(delta){const rounds=snapshot?.rounds||[],i=rounds.findIndex(x=>x.id===q()?.id);return switchRound(rounds[i+delta]?.id);}
+  $('previousRound').onclick=()=>run(()=>adjacent(-1));$('followingRound').onclick=()=>run(()=>adjacent(1));
+  $('addPlanned').onclick=()=>run(async()=>{
+    const text=prompt('Add a question to the plan (current question stays open)')?.trim();if(!text)return;if(text.length>2000)throw new Error('Limit questions to 2,000 characters.');
+    const hidden=confirm('Use simultaneous reveal? Cancel selects review-before-showing.');
+    await rpc('postit_append_question',{p_room:room,p_current:q().id,p_text:text,p_display:hidden?'hidden':'moderated'});await refresh(true);
+  });
   $('nextRound').onclick=()=>run(async()=>{
     const text=prompt('New question (current question will close)')?.trim();if(!text)return;if(text.length>2000)throw new Error('Limit questions to 2,000 characters.');
     const hidden=confirm('Use simultaneous reveal for this question? Cancel selects review-before-showing.');

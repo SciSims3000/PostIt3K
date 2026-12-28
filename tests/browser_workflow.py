@@ -37,7 +37,14 @@ CAPTCHA="window.turnstile={render:(_,o)=>{setTimeout(()=>o.callback('fixture-tok
 QR="window.QRCode=function(el,o){el.textContent='fixture QR';el.dataset.url=o.text};QRCode.CorrectLevel={M:1};"
 def stamp(delta=0):return (datetime.now(timezone.utc)+timedelta(seconds=delta)).isoformat()
 class Fixture:
-    def __init__(self):self.room=None;self.q=None;self.notes=[];self.members=set();self.votes={};self.receipts={};self.reject_next=False;self.lose_next=False;self.guest_expiry=None;self.guest_reads=0
+    def __init__(self):self.room=None;self.q=None;self.notes=[];self.members=set();self.votes={};self.receipts={};self.reject_next=False;self.lose_next=False;self.guest_expiry=None;self.guest_reads=0;self.rounds=[];self.saved={}
+    def new_question(self,text,display,planned):
+        q=dict(id=str(uuid.uuid4()),question_text=text,display_order=len(self.rounds),planned=planned,workflow_mode='collect',display_mode=display,submission_status='closed' if planned else 'open',timer_ends_at=None,board_groups=[],revealed_at=None)
+        self.rounds.append(q);self.saved[q['id']]=([],{});return q
+    def switch(self,target):
+        self.q.update(submission_status='closed',timer_ends_at=None);self.q=target;self.notes,self.votes=self.saved[target['id']];self.room['shared']=False
+        if target['planned']:target.update(planned=False,submission_status='open',workflow_mode='collect')
+        else:target.update(submission_status='closed',workflow_mode='organise')
     def response(self,name,p,session):
         user=(session or {}).get('user',{});uid=user.get('id');host=uid=='host'
         def ok(data):return {'data':data,'error':None}
@@ -48,11 +55,12 @@ class Fixture:
             if not host or not self.room or p['p_room']!=self.room['id']:return fail('forbidden')
             return ok({'room_id':self.room['id'],'room':self.room['title'],'created_at':stamp(),'rows':[
                 dict(round=1,question=self.q['question_text'],idea=n['response_text'],name=None,group=n['group'],colour=n['colour'],votes=sum(n['id'] in x for x in self.votes.values()),created_at=n['created_at']) for n in self.notes if n['moderation_status']=='approved']})
-        if name=='postit_create_board':
+        if name=='postit_create_planned_board':
             if not host:return fail('forbidden')
             self.room=dict(id='room-test',room_id='room-test',joining_code='012345',title=p['p_text'],expires_at=stamp(3600),status='open',participation_mode=p['p_identity'])
-            self.q=dict(id='q1',question_text=p['p_text'],workflow_mode='collect',display_mode=p['p_display'],submission_status='open',timer_ends_at=None,board_groups=[],revealed_at=None)
-            self.notes=[];self.members=set();self.votes={};return ok({'room_id':self.room['id']})
+            self.rounds=[];self.saved={};self.q=self.new_question(p['p_text'],p['p_display'],False);self.notes,self.votes=self.saved[self.q['id']];self.members=set()
+            for t in p['p_more']:self.new_question(t,p['p_display'],True)
+            return ok({'room_id':self.room['id']})
         if name=='join_room':
             if not self.room or p['p_code']!='012345' or self.room['status']!='open':return fail('room_unavailable')
             if self.room['participation_mode']=='named' and not p.get('p_display_name'):return fail('display_name_required_max_80')
@@ -84,7 +92,7 @@ class Fixture:
                 count=sum(n['id'] in x for x in self.votes.values())
                 rows.append({**n,'votes':count if host or self.q['workflow_mode']=='present' else None,'voted':n['id'] in self.votes.get(uid,set())})
             if not host:self.guest_reads+=1
-            return ok({**self.room,'expires_at':self.guest_expiry if not host and self.guest_expiry else self.room['expires_at'],'question':self.q,'notes':rows,'show_responses':shared,'remaining_votes':3-len(self.votes.get(uid,set())),'server_time':stamp(),**({'joined_count':len(self.members),'submission_count':len(self.notes),'approved_count':sum(n['moderation_status']=='approved' for n in self.notes),'review_count':sum(n['moderation_status'] in ('held','pending') for n in self.notes)} if host else {})})
+            return ok({**self.room,'expires_at':self.guest_expiry if not host and self.guest_expiry else self.room['expires_at'],'question':self.q,'notes':rows,'show_responses':shared,'remaining_votes':3-len(self.votes.get(uid,set())),'server_time':stamp(),**({'rounds':self.rounds,'joined_count':len(self.members),'submission_count':len(self.notes),'approved_count':sum(n['moderation_status']=='approved' for n in self.notes),'review_count':sum(n['moderation_status'] in ('held','pending') for n in self.notes)} if host else {})})
         if name=='postit_vote':
             if host or uid not in self.members or self.q['workflow_mode']!='prioritise':return fail('voting_closed')
             v=self.votes.setdefault(uid,set())
@@ -110,8 +118,12 @@ class Fixture:
             self.q.update(display_mode='live',workflow_mode='organise',submission_status='closed',revealed_at=stamp(),timer_ends_at=None);self.room['shared']=p.get('p_share',False)
             for n in self.notes:
                 if n['moderation_status']=='held':n['moderation_status']='approved'
+        elif name=='postit_append_question':
+            target=self.new_question(p['p_text'],p['p_display'],True);return ok({'question_id':target['id']})
+        elif name=='postit_select_question':
+            target=next(x for x in self.rounds if x['id']==p['p_target']);self.switch(target);return ok({'question_id':self.q['id']})
         elif name=='postit_next_question':
-            self.q=dict(id=str(uuid.uuid4()),question_text=p['p_text'],display_mode=p['p_display'],workflow_mode='collect',submission_status='open',timer_ends_at=None,board_groups=[],revealed_at=None);self.notes=[];self.votes={}
+            target=self.new_question(p['p_text'],p['p_display'],True);self.switch(target)
         else:raise AssertionError(name)
         return ok({'ok':True})
 fixture=Fixture()
@@ -147,8 +159,8 @@ with sync_playwright() as playwright:
     click(host,'#liveBtn');expect(host.locator('#home')).to_be_visible();click(host,'#asGuest');expect(host.locator('#joinFields')).to_be_visible();expect(host.locator('#hostFields')).to_be_hidden();expect(host.locator('#connect')).to_be_disabled();click(host,'#backLocal');click(host,'#asHost');expect(host.locator('#hostFields')).to_be_visible();expect(host.locator('#joinFields')).to_be_hidden();host.locator('#mail').fill('fixture@example.invalid');host.locator('#pass').fill('fixture-password');click(host,'#connect')
     expect(host.locator('#roomSetup')).to_be_visible();host.locator('#activityTemplate').select_option('retrieval')
     expect(host.locator('#topic')).to_have_value('What can you recall about our last lesson without looking at your notes?')
-    host.locator('#topic').fill('What should we investigate?');click(host,'#sessionOptions summary');host.locator('#roundStyle').select_option('hidden');click(host,'#createLive')
-    check(host,'#joinNumber','012345');expect(host.locator('#qr')).to_have_attribute('data-url',URL+'?join=012345')
+    host.locator('#topic').fill('What should we investigate?');click(host,'#questionPlan summary');host.locator('#plannedQuestions').fill('What evidence supports our ideas?\nWhat could we improve?');click(host,'#sessionOptions summary');host.locator('#roundStyle').select_option('hidden');click(host,'#createLive')
+    check(host,'#roundPosition','Question 1 of 3');check(host,'#joinNumber','012345');expect(host.locator('#qr')).to_have_attribute('data-url',URL+'?join=012345')
     guest.goto(URL+'?join=012345');expect(guest.locator('#home')).to_be_hidden();expect(guest.locator('#hostFields')).to_be_hidden();expect(guest.locator('#code')).to_have_value('012345');click(guest,'#connect');check(guest,'#topicText','What should we investigate?')
     # HTTP failure after server commit: exact receipt retry does not duplicate.
     fixture.lose_next=True;guest.locator('#reply').fill('<img src=x onerror=alert(1)>');click(guest,'#sendLive')
@@ -170,6 +182,18 @@ with sync_playwright() as playwright:
     click(guest,'#guestBoard button');check(guest,'#guestHint','2 of 3 votes')
     click(host,'#startTimer');expect(guest.locator('#guestTimer')).to_contain_text(':',timeout=12000)
     fixture.q['timer_ends_at']=stamp(-1);check(guest,'#guestTimer','Time is up');expect(guest.locator('#guestBoard button')).to_be_disabled()
+    dialog(host);click(host,'[data-phase=present]');check(guest,'#guestBoard','1 votes')
+    # New planned round uses the original room code. Revisit the first
+    # round without reopening voting or automatically sharing its ideas.
+    dialog(host);click(host,'#followingRound');check(host,'#roundPosition','Question 2 of 3')
+    check(guest,'#topicText','What evidence supports our ideas?');expect(guest.locator('#reply')).to_be_visible();assert guest.locator('#guestBoard .note').count()==0
+    guest.locator('#reply').fill('Independent second round idea');click(guest,'#sendLive');check(guest,'#liveStatus','Idea received.')
+    check(host,'#review','Independent second round idea')
+    # Append without ending collection.
+    def add_dialog(d):d.accept('A fourth question') if d.type=='prompt' else d.accept()
+    host.on('dialog',add_dialog);click(host,'#addPlanned');check(host,'#roundPosition','Question 2 of 4');host.remove_listener('dialog',add_dialog)
+    dialog(host);click(host,'#previousRound');check(host,'#roundPosition','Question 1 of 4');check(host,'#screenPhase','Organise')
+    check(host,'#approved','Evidence');check(guest,'#topicText','What should we investigate?');assert guest.locator('#guestBoard .note').count()==0
     dialog(host);click(host,'[data-phase=present]');check(guest,'#guestBoard','1 votes')
     # An approaching server-reported room expiry must clear the guest board
     # without waiting for another polling interval (fixture-only clock override).
