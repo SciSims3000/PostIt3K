@@ -1,0 +1,86 @@
+name: PostIt3K checks
+on:
+  push:
+    branches: ['release/v0.3.0-rc.1']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: node --check live-room.js
+      - run: python tests/browser_workflow.py
+  database:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: disposable
+        ports:
+          - 54322:5432
+        options: >-
+          --health-cmd "pg_isready"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGPASSWORD: disposable
+      POSTIT3K_TEST_DB: disposable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'psycopg[binary]>=3,<4'
+      - run: python supabase/tests/check_transitions.py
+      - run: python tests/workflow_db.py
+  supabase-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: supabase/setup-cli@v3
+        with:
+          version: '2.84.2'
+      - name: Prepare disposable Supabase
+        run: |
+          mkdir -p "$RUNNER_TEMP/postit3k-local/supabase"
+          cp tests/supabase-local.toml "$RUNNER_TEMP/postit3k-local/supabase/config.toml"
+          cp -r supabase/migrations "$RUNNER_TEMP/postit3k-local/supabase/"
+          echo "POSTIT3K_LOCAL_DIR=$RUNNER_TEMP/postit3k-local" >> "$GITHUB_ENV"
+          echo "POSTIT3K_LOCAL_TEST=disposable" >> "$GITHUB_ENV"
+      - name: Start loopback stack and apply migrations
+        run: |
+          cd "$POSTIT3K_LOCAL_DIR"
+          supabase start -x studio,imgproxy,storage-api,edge-runtime,logflare,vector,supavisor,postgres-meta,mailpit > "$RUNNER_TEMP/supabase-start.log" 2>&1 || { tail -n 45 "$RUNNER_TEMP/supabase-start.log"; exit 1; }
+      - name: Install fixture-only dependencies
+        run: |
+          npm install --no-save --no-package-lock @supabase/supabase-js@2.49.4
+          command -v psql || { sudo apt-get update && sudo apt-get install -y postgresql-client; }
+      - run: node tests/supabase_integration.mjs
+      - name: Diagnose failed local Realtime transport
+        if: failure()
+        run: |
+          docker ps --format '{{.Names}} {{.Status}}'
+          for container in $(docker ps --format '{{.Names}}' | grep -E 'realtime.*postit3k-ci' || true); do
+            docker logs --tail 80 "$container" 2>&1 | sed -E 's/eyJ[A-Za-z0-9_.-]+/[redacted-test-token]/g'
+          done
+      - name: Stop disposable Supabase
+        if: always()
+        run: |
+          if [ -n "$POSTIT3K_LOCAL_DIR" ] && [ -d "$POSTIT3K_LOCAL_DIR" ]; then
+            cd "$POSTIT3K_LOCAL_DIR"
+            supabase stop --no-backup
+          fi
