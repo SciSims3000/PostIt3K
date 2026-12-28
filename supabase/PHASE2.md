@@ -108,3 +108,14 @@ fresh synthetic identities. No hosted test credentials are required by CI.
 
 Sources: repository Phase 1 review, migration and auth-test page. See the
 official documentation linked in PHASE1.md for security and Realtime details.
+
+## RC2 facilitator tools (28/12/2026)
+The third migration adds owner-only counters, atomic group merging and retained
+room export/listing. It does not broaden table privileges, modify the Realtime
+publication or extend retention. Export returns approved, revealed/non-hidden
+responses across all rounds only and excludes participant/voter/receipt IDs.
+Room export is capped at 5,000 approved ideas; the 20 most recent retained
+sessions can be selected for a combined CSV. Each room is exported as one
+snapshot, not a transaction spanning multiple rooms. Counts mean joined
+membership rather than online presence. CI tests must pass on the new revision;
+hosted Auth, QR, Realtime and real-device collaboration remain release gates.

@@ -44,3 +44,19 @@ Tests: `node --check live-room.js`, `python supabase/tests/check_transitions.py`
 The browser harness uses an explicitly fake service, not production. The
 database harness simulates Auth claims, not real Supabase authentication or
 Realtime delivery. Hosted multi-device testing remains a separate release gate.
+
+## RC2 facilitator tools
+- Card size and scrollable group columns, including keyboard-accessible group
+  selectors and atomic group merging during Organise.
+- Owner-only counts for participants joined and current-question submissions,
+  awaiting review and approved notes. Joined is not online presence.
+- Five editable activity templates: retrieval, inquiry, exit ticket, staff
+  planning and evaluate/improve.
+- Approved-only CSV export across all questions in a room, or selected rooms
+  among the 20 most recent retained sessions. Exports include named display
+  names only for named rooms, never participant IDs or unrevealed responses.
+  Each room export is one bounded snapshot; if over 5,000 approved notes,
+  it fails explicitly rather than silently truncating. Sessions expire under
+  the existing seven-day retention rule.
+- Requires the additive facilitator-tools migration after Phase 2. Do not
+  deploy until the hosted configuration and real-device test gates pass.

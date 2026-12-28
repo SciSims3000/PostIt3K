@@ -43,7 +43,8 @@
     submission_conflict:'This submission ID is already in use. Start a new draft.',
     anonymous_session_required:'Join as a participant before submitting.',
     invalid_response:'Write an idea of 1–500 characters.',
-    organise_required:'Switch to Organise to edit groups.'
+    organise_required:'Switch to Organise to edit groups.',
+    export_limit:'This room has more than 5,000 approved ideas; no partial export was downloaded.'
   })[e.code||e.message] || (e.code==='PGRST202'?'The live database has not been upgraded to this release. Use the local board.':e.message||'Connection failed.');
   function serviceError(code,message){const e=new Error(message||code);e.code=code;return e}
   async function result(call) {
@@ -89,6 +90,7 @@
   function clearBoard() {
     healthy=false;signature='';snapshot=null;notes=[];
     $('approved').replaceChildren();$('review').replaceChildren();$('guestBoard').replaceChildren();
+    for(const id of ['joinedStat','submittedStat','reviewStat','approvedStat'])$(id).textContent='—';
     for(const id of ['liveTitle','topicText','hostTimer','guestTimer','approvedCount','pendingCount','screenPhase','guestPhase','joinNumber'])$(id).textContent='';
     $('qr').replaceChildren();qrCode='';$('moreIdeas').hidden=true;
     $('compose').hidden=true;$('revealLive').hidden=true;$('addLiveGroup').hidden=true;
@@ -174,15 +176,40 @@
       if(!session?.user || (host?session.user.is_anonymous===true:session.user.is_anonymous!==true))throw new Error('Unexpected authentication role.');
     } finally{$('pass').value='';resetCaptcha();}
   }
+  const TEMPLATES={
+    retrieval:['What can you recall about our last lesson without looking at your notes?','hidden'],
+    inquiry:['What could we investigate, and what evidence would help us answer the question?','moderated'],
+    feedback:['What did you learn today, and what is one question you still have?','moderated'],
+    staff:['What is one priority we should address, and why?','hidden'],
+    improve:['What worked, what did not, and what could we improve next time?','moderated']
+  };
+  $('activityTemplate').onchange=()=>{
+    const t=TEMPLATES[$('activityTemplate').value];if(!t)return;
+    if($('topic').value.trim()&&!confirm('Replace the current question with this editable template?')){$('activityTemplate').value='';return;}
+    $('topic').value=t[0];$('roundStyle').value=t[1];
+  };
+  $('boardSize').onchange=()=>$('approved').dataset.size=$('boardSize').value;
+  $('boardLayout').onchange=()=>$('approved').dataset.layout=$('boardLayout').value;
   async function roomList() {
-    $('resumeRooms').replaceChildren();
-    // Existing Phase 1 owner-only RLS; no cross-room listing is allowed.
-    const rows=await result(client.from('rooms').select('id,title,joining_code,expires_at,status').eq('status','open').gt('expires_at',new Date().toISOString()).order('created_at',{ascending:false}).limit(20));
-    if(rows.length){
-      $('resumeRooms').append(node('h3','','Resume an open room'));
-      for(const r of rows){const row=node('div','row resume');row.append(node('span','grow',r.title+' · '+r.joining_code),btn('Resume',()=>run(()=>enter(r.id,true))));$('resumeRooms').append(row);}
+    $('resumeRooms').replaceChildren();$('exportSelected').hidden=true;
+    const rows=await rpc('postit_retained_rooms');
+    if(!rows.length)return;
+    $('resumeRooms').append(node('h3','','Recent sessions (up to 20)'));
+    for(const r of rows){
+      const row=node('div','archive-row'),cb=node('input'),label=node('label');
+      cb.type='checkbox';cb.value=r.id;cb.id='archive-'+r.id;label.htmlFor=cb.id;
+      label.textContent=r.title+' · '+(r.status==='open'?'Open · '+r.joining_code:'Closed / expired');
+      row.append(cb,label);
+      if(r.status==='open')row.append(btn('Resume',()=>run(()=>enter(r.id,true))));
+      $('resumeRooms').append(row);
     }
+    $('exportSelected').hidden=false;
   }
+  $('exportSelected').onclick=()=>run(async()=>{
+    const ids=[...$('resumeRooms').querySelectorAll('input:checked')].map(x=>x.value);
+    if(!ids.length)throw new Error('Select at least one session.');
+    await exportRooms(ids);
+  });
   $('connect').onclick=()=>run(async()=>{
     if(host&&(!session?.user||session.user.is_anonymous===true)&&(!$('mail').value.trim()||!$('pass').value))throw new Error('Enter your facilitator email and password.');
     const code=$('code').value.trim();
@@ -315,7 +342,9 @@
       if(groups.length>1){
         const heading=node('div','row');heading.append(node('h3','grow',(group||'Ungrouped')+' · '+list.length));
         if(host&&phase==='organise'&&group){
-          const edit=node('div','row board-edit');edit.append(boardAction('Rename',async()=>{const n=prompt('Group name',group)?.trim();if(n&&n!==group)await groupAction('rename',group,n);}),boardAction('Dissolve',async()=>{if(confirm('Return these ideas to Ungrouped?'))await groupAction('remove',group);}));heading.append(edit);
+          const edit=node('div','row board-edit');edit.append(boardAction('Rename',async()=>{const n=prompt('Group name',group)?.trim();if(n&&n!==group)await groupAction('rename',group,n);}),boardAction('Dissolve',async()=>{if(confirm('Return these ideas to Ungrouped?'))await groupAction('remove',group);}));
+          if(groups.length>2){const sel=node('select','merge-choice');sel.setAttribute('aria-label','Merge '+group+' into');sel.add(new Option('Merge into…',''));for(const dest of groups.filter(x=>x&&x!==group))sel.add(new Option(dest,dest));sel.onchange=()=>{const dest=sel.value;sel.value='';if(dest&&confirm('Merge '+group+' into '+dest+'?'))void run(()=>groupAction('merge',group,dest));};edit.append(sel);}
+          heading.append(edit);
         }lane.append(heading);
         if(host&&phase==='organise'){
           lane.ondragover=e=>{e.preventDefault();lane.classList.add('over')};lane.ondragleave=e=>{if(!lane.contains(e.relatedTarget))lane.classList.remove('over')};
@@ -330,7 +359,8 @@
     const question=q(),phase=question.workflow_mode,approved=notes.filter(n=>n.moderation_status==='approved'&&question.display_mode!=='hidden');
     const waiting=notes.filter(n=>['pending','held'].includes(n.moderation_status));
     $('liveTitle').textContent=question.question_text;$('screenPhase').textContent=TITLES[phase];
-    $('phaseHint').textContent=HINTS[phase];$('approvedCount').textContent=approved.length+' visible ideas'+(hasMore?' (first 1,000)':'');
+    $('phaseHint').textContent=HINTS[phase];
+    for(const [id,key] of [['joinedStat','joined_count'],['submittedStat','submission_count'],['reviewStat','review_count'],['approvedStat','approved_count']])$(id).textContent=Number.isInteger(snapshot[key])?String(snapshot[key]):'—';$('approvedCount').textContent=approved.length+' visible ideas'+(hasMore?' (first 1,000)':'');
     $('pendingCount').textContent=waiting.length+' awaiting review · '+approved.length+' visible';
     $('revealLive').hidden=question.display_mode!=='hidden';$('addLiveGroup').hidden=phase!=='organise';
     $('pauseLive').hidden=phase!=='collect';$('startTimer').hidden=$('stopTimer').hidden=$('timerMinutes').hidden=$('timerLabel').hidden=!['collect','prioritise'].includes(phase);
@@ -399,12 +429,19 @@
     state.index=i;state.notes.push(...approved.map(n=>({id:n.id,q:i,text:n.response_text,name:'',group:n.group||'',votes:n.votes||0})));
     mode='host';save();swap(false);clearBoard();
   });
-  $('exportLive').onclick=()=>run(async()=>{
-    const csvEscape=v=>'"'+String(v??'').replace(/^[\s]*[=+@-]/,"'$&").replaceAll('"','""')+'"';
-    const rows=[['Question','Idea','Name','Group','Votes'],...notes.filter(n=>n.moderation_status==='approved').map(n=>[q().question_text,n.response_text,n.display_name,n.group,n.votes])];
-    const url=URL.createObjectURL(new Blob(['\ufeff',rows.map(r=>r.map(csvEscape).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
-    const a=document.createElement('a');a.href=url;a.download='postit3k-live-results.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
-  });
+  async function exportRooms(ids){
+    if(!confirm('Export approved responses across all questions in the selected session(s)? Named responses include display names. Keep the file private.'))return;
+    const rows=[['Session ID','Session','Session created (UTC)','Round','Question','Idea','Name','Group','Colour','Votes','Submitted (UTC)']];
+    for(const id of ids){
+      const data=await rpc('postit_export_room',{p_room:id});
+      for(const n of data.rows)rows.push([data.room_id,data.room,data.created_at,n.round,n.question,n.idea,n.name,n.group,n.colour,n.votes,n.created_at]);
+    }
+    const esc=v=>'"'+String(v??'').replace(/^[\s]*[=+@-]/,"'$&").replaceAll('"','""')+'"';
+    const url=URL.createObjectURL(new Blob(['\ufeff',rows.map(r=>r.map(esc).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+    const a=document.createElement('a');a.href=url;a.download='postit3k-session-results.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    status('Exported '+(rows.length-1)+' approved ideas from '+ids.length+' session(s).');
+  }
+  $('exportLive').onclick=()=>run(()=>exportRooms([room]));
   $('leave').onclick=()=>run(async()=>{
     if(host&&!confirm('Leave this room open? You can sign in again and resume it.'))return;
     stopRoom();accessView();await result(client.auth.signOut({scope:'local'}));resetCaptcha();history.replaceState(null,'',location.pathname);status('Left room.');

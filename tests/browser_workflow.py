@@ -43,6 +43,11 @@ class Fixture:
         def ok(data):return {'data':data,'error':None}
         def fail(e):return ok({'error':e})
         if name=='read':return ok([self.room] if host and self.room and self.room['status']=='open' else [])
+        if name=='postit_retained_rooms':return ok([self.room] if host and self.room else [])
+        if name=='postit_export_room':
+            if not host or not self.room or p['p_room']!=self.room['id']:return fail('forbidden')
+            return ok({'room_id':self.room['id'],'room':self.room['title'],'created_at':stamp(),'rows':[
+                dict(round=1,question=self.q['question_text'],idea=n['response_text'],name=None,group=n['group'],colour=n['colour'],votes=sum(n['id'] in x for x in self.votes.values()),created_at=n['created_at']) for n in self.notes if n['moderation_status']=='approved']})
         if name=='postit_create_board':
             if not host:return fail('forbidden')
             self.room=dict(id='room-test',room_id='room-test',joining_code='012345',title=p['p_text'],expires_at=stamp(3600),status='open',participation_mode=p['p_identity'])
@@ -79,7 +84,7 @@ class Fixture:
                 count=sum(n['id'] in x for x in self.votes.values())
                 rows.append({**n,'votes':count if host or self.q['workflow_mode']=='present' else None,'voted':n['id'] in self.votes.get(uid,set())})
             if not host:self.guest_reads+=1
-            return ok({**self.room,'expires_at':self.guest_expiry if not host and self.guest_expiry else self.room['expires_at'],'question':self.q,'notes':rows,'show_responses':shared,'remaining_votes':3-len(self.votes.get(uid,set())),'server_time':stamp()})
+            return ok({**self.room,'expires_at':self.guest_expiry if not host and self.guest_expiry else self.room['expires_at'],'question':self.q,'notes':rows,'show_responses':shared,'remaining_votes':3-len(self.votes.get(uid,set())),'server_time':stamp(),**({'joined_count':len(self.members),'submission_count':len(self.notes),'approved_count':sum(n['moderation_status']=='approved' for n in self.notes),'review_count':sum(n['moderation_status'] in ('held','pending') for n in self.notes)} if host else {})})
         if name=='postit_vote':
             if host or uid not in self.members or self.q['workflow_mode']!='prioritise':return fail('voting_closed')
             v=self.votes.setdefault(uid,set())
@@ -93,6 +98,10 @@ class Fixture:
             self.q.update(workflow_mode=p['p_mode'],submission_status='open' if p['p_mode']=='collect' else 'closed',timer_ends_at=None);self.room['shared']=p['p_mode'] in ('prioritise','present')
         elif name=='postit_group':
             if p['p_action']=='add':self.q['board_groups'].append(p['p_new'])
+            elif p['p_action']=='merge':
+                for n in self.notes:
+                    if n['group']==p['p_group']:n['group']=p['p_new']
+                self.q['board_groups'].remove(p['p_group'])
             elif p['p_action']=='move':
                 next(n for n in self.notes if n['id']==p['p_note'])['group']=p['p_group']
         elif name=='postit_collection':self.q.update(submission_status='open' if p['p_open'] else 'closed',timer_ends_at=None)
@@ -133,6 +142,8 @@ with sync_playwright() as playwright:
     check(host,'#board','Legacy local note')
     local.close()
     click(host,'#liveBtn');click(host,'#asHost');host.locator('#mail').fill('fixture@example.invalid');host.locator('#pass').fill('fixture-password');click(host,'#connect')
+    dialog(host);host.locator('#activityTemplate').select_option('retrieval')
+    expect(host.locator('#topic')).to_have_value('What can you recall about our last lesson without looking at your notes?')
     host.locator('#topic').fill('What should we investigate?');host.locator('#roundStyle').select_option('hidden');click(host,'#createLive')
     check(host,'#joinNumber','012345');expect(host.locator('#qr')).to_have_attribute('data-url',URL+'?join=012345')
     guest.goto(URL+'?join=012345');expect(guest.locator('#code')).to_have_value('012345');click(guest,'#connect');check(guest,'#topicText','What should we investigate?')
@@ -140,13 +151,18 @@ with sync_playwright() as playwright:
     fixture.lose_next=True;guest.locator('#reply').fill('<img src=x onerror=alert(1)>');click(guest,'#sendLive')
     check(guest,'#liveStatus','Fixture connection lost');expect(guest.locator('#sendLive')).to_have_text('Retry idea');click(guest,'#sendLive')
     check(guest,'#liveStatus','Idea received.');assert len(fixture.notes)==1
+    check(host,'#joinedStat','1');check(host,'#submittedStat','1');check(host,'#reviewStat','1');
     check(host,'#review','<img src=x onerror=alert(1)>');assert host.locator('#review img').count()==0
     assert host.locator('#approved').inner_text().find('<img')==-1
     host.on('dialog',accept_reveal:=lambda d:d.accept());click(host,'#revealLive');check(host,'#approved','<img src=x onerror=alert(1)>')
     host.remove_listener('dialog',accept_reveal)
     check(host,'#screenPhase','Organise');check(guest,'#guestBoard','<img src=x onerror=alert(1)>')
     dialog(host,'Investigation');click(host,'#addLiveGroup');check(host,'#approved','Investigation')
-    host.locator('#approved select').select_option('Investigation');check(host,'#approved','Investigation · 1')
+    host.locator('#approved select').first.select_option('Investigation');check(host,'#approved','Investigation · 1')
+    host.locator('#boardSize').select_option('large');expect(host.locator('#approved')).to_have_attribute('data-size','large')
+    host.locator('#boardLayout').select_option('columns');expect(host.locator('#approved')).to_have_attribute('data-layout','columns')
+    dialog(host,'Evidence');click(host,'#addLiveGroup');check(host,'#approved','Evidence')
+    dialog(host);host.get_by_label('Merge Investigation into').select_option('Evidence');check(host,'#approved','Evidence · 1')
     dialog(host);click(host,'[data-phase=prioritise]');check(guest,'#guestBoard','<img src=x onerror=alert(1)>')
     click(guest,'#guestBoard button');check(guest,'#guestHint','2 of 3 votes')
     click(host,'#startTimer');expect(guest.locator('#guestTimer')).to_contain_text(':',timeout=12000)
@@ -167,6 +183,9 @@ with sync_playwright() as playwright:
     click(guest,'#connect');check(guest,'#guestBoard','1 votes')
     # Leave/rejoin/resume on facilitator unchanged room, access fail-closed after closure.
     dialog(host);click(host,'#closeLive');check(host,'#liveStatus','Room ended.')
+    host.locator('#resumeRooms input').check();dialog(host)
+    with host.expect_download() as download:click(host,'#exportSelected')
+    csv=Path(download.value.path()).read_text(encoding='utf-8-sig');assert 'Evidence' in csv and '<img src=x onerror=alert(1)>' in csv
     check(guest,'#liveStatus','Room unavailable',timeout=15000)
     assert guest.locator('#guestBoard .note').count()==0
     assert not errors,errors
