@@ -119,3 +119,11 @@ sessions can be selected for a combined CSV. Each room is exported as one
 snapshot, not a transaction spanning multiple rooms. Counts mean joined
 membership rather than online presence. CI tests must pass on the new revision;
 hosted Auth, QR, Realtime and real-device collaboration remain release gates.
+
+## Classroom concurrency regression
+The disposable PostgreSQL test includes 31 synthetic anonymous identities
+competing for 30 places, parallel submissions with exact receipt retries,
+30-device snapshot visibility before/after reveal, 120 vote requests (4 per
+participant, exactly 90 accepted), retained export, and actual server-clock
+room expiry. This measures database correctness, not real network latency,
+Supabase Auth, or Realtime throughput. No real student data or hosted keys.

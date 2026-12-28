@@ -3,6 +3,7 @@ schema (not real Supabase Auth or Realtime). Only a disposable loopback DB.
 The -- explicitly enabled -- fixture creates test roles, users and schema.
 """
 import json, os, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 import psycopg
@@ -116,3 +117,62 @@ with connect() as admin:
     require(len(call(owner,False,'postit_export_room',rid)['rows'])==4,'closed room archive')
     require(call(owner,False,'postit_retained_rooms')[0]['joining_code'] is None,'closed code hidden')
     print('PASS: migrations on disposable PostgreSQL 17; owner/guest access, private grants, hidden reveal, group scope, vote budget, receipt replay, timer expiry, question switch, closure.')
+
+    # A realistic class of independently authenticated synthetic identities.
+    # Separate connections and transactions exercise Postgres locking, not a
+    # sequential mock. All writes stay inside this disposable CI database.
+    students=[uuid4() for _ in range(31)]
+    for uid in students:admin.execute('insert into auth.users values(%s,true)',(uid,))
+    classroom=call(owner,False,'postit_create_board','Synthetic classroom','anonymous','hidden')
+    cr,cq=classroom['room_id'],classroom['question_id']
+    code=classroom['joining_code']
+    require(as_user(owner,False,"update public.rooms set max_participants=30 where id=%s returning id",(cr,)) is not None,'class capacity')
+    start=time.monotonic()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        joins=list(pool.map(lambda uid:call(uid,True,'join_room',code),students))
+        admitted=[uid for uid,res in zip(students,joins) if 'room_id' in res]
+        rejected=[res for res in joins if 'room_id' not in res]
+        require(len(admitted)==30 and len(rejected)==1 and rejected[0]['error']=='room_unavailable','concurrent capacity')
+        require(call(admitted[0],True,'join_room',code)['room_id']==cr,'existing member rejoins full room')
+        def submit(uid):
+            sid=uuid4()
+            receipt=call(uid,True,'submit_response',cr,cq,sid,'Synthetic class idea '+str(uid),'yellow')
+            require('note_id' in receipt,'class submit: '+str(receipt))
+            require(call(uid,True,'submit_response',cr,cq,sid,'Synthetic class idea '+str(uid),'yellow')==receipt,'class receipt retry')
+            return receipt['note_id']
+        class_notes=list(pool.map(submit,admitted))
+        require(len(set(class_notes))==30,'30 distinct submissions')
+        hidden=list(pool.map(lambda uid:call(uid,True,'postit_guest_state',cr),admitted))
+        require(all(h.get('notes')==[] for h in hidden),'hidden ideas on all devices')
+        counts=call(owner,False,'postit_host_state',cr)
+        require(counts['joined_count']==30 and counts['submission_count']==30 and counts['review_count']==30,'class counters')
+        require(call(owner,False,'postit_reveal',cr,cq,True)['revealed']==30,'class simultaneous reveal')
+        def snapshot(uid):
+            return call(uid,True,'postit_guest_state',cr,cq,None,None,50)
+        visible=list(pool.map(snapshot,admitted))
+        require(all(len(v.get('notes',[]))==30 for v in visible),'all class devices see all revealed ideas')
+        require(call(owner,False,'postit_phase',cr,cq,'prioritise')['mode']=='prioritise','class prioritise')
+        # Four concurrent votes for each independent identity: exactly three
+        # may succeed regardless of arrival order.
+        ballots=[(uid,note) for uid in admitted for note in class_notes[:4]]
+        results=list(pool.map(lambda item:call(item[0],True,'postit_vote',cr,cq,item[1],True),ballots))
+        for offset in range(0,len(results),4):
+            four=results[offset:offset+4]
+            require(sum('remaining' in x for x in four)==3 and sum(x.get('error')=='vote_limit' for x in four)==1,'concurrent individual vote ceiling')
+        require(call(owner,False,'postit_phase',cr,cq,'present')['mode']=='present','class present')
+        totals=list(pool.map(snapshot,admitted))
+        require(all(sum(n['votes'] for n in v['notes'])==90 for v in totals),'90 votes visible consistently')
+        require(len(call(owner,False,'postit_export_room',cr)['rows'])==30,'class archive complete')
+    duration=time.monotonic()-start
+    # Let the actual server clock pass an authorised shortened room deadline.
+    require(as_user(owner,False,"update public.rooms set expires_at=clock_timestamp()+interval '3 seconds' where id=%s returning id",(cr,)) is not None,'shorten class expiry')
+    time.sleep(3.2)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        expired=list(pool.map(lambda uid:call(uid,True,'postit_guest_state',cr),admitted))
+    require(all(v.get('error')=='room_unavailable' for v in expired),'all 30 lose access after expiry')
+    require(call(admitted[0],True,'join_room',code)['error']=='room_unavailable','expired join rejected')
+    require(call(admitted[0],True,'submit_response',cr,cq,uuid4(),'Late idea','yellow')['error']=='room_unavailable','expired submission rejected')
+    require(call(admitted[0],True,'postit_vote',cr,cq,class_notes[0],True)['error']=='room_unavailable','expired vote rejected')
+    require(call(owner,False,'postit_host_state',cr)['error']=='forbidden','expired owner live state rejected')
+    require(len(call(owner,False,'postit_export_room',cr)['rows'])==30,'expired retained export remains available to owner')
+    print(f'PASS: 30 concurrent class participants; 31st denied, 30 exact receipts, 30 revealed notes, 90 votes, capacity/expiry and retained export. Workload: {duration:.2f} seconds (CI database only).')
